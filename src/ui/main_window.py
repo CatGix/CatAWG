@@ -53,7 +53,7 @@ from ui.pages.about_page import AboutPage
 from ui.pages.dashboard_page import DashboardPage
 from ui.pages.diagnostics_page import DiagnosticsPage
 from ui.pages.routing_page import RoutingPage
-from ui.theme import AmbientGlowShell, ThemePalette, build_app_icon, build_stylesheet, resolve_palette
+from ui.theme import AmbientGlowShell, ThemePalette, build_app_icon, build_qt_palette, build_stylesheet, resolve_palette
 from ui.tray import CatAWGTray
 from utils.i18n import get_language, set_language, tr
 from utils.privileges import is_admin, relaunch_as_admin
@@ -510,6 +510,7 @@ class MainWindow(QMainWindow):
         self._palette = resolve_palette(theme_pref)
         app = QApplication.instance()
         if app is not None:
+            app.setPalette(build_qt_palette(self._palette))
             app.setStyleSheet(build_stylesheet(self._palette))
         self._shell_widget.apply_theme(self._palette)
         self._tray.apply_theme(self._palette)

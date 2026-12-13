@@ -13,6 +13,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
     QPolygonF,
@@ -158,6 +159,25 @@ def resolve_palette(theme_pref: str) -> ThemePalette:
     if theme_pref == "light":
         return LIGHT_PALETTE
     return DARK_PALETTE
+
+
+def build_qt_palette(p: ThemePalette) -> QPalette:
+    """Build an explicit QPalette so Fusion popups (QComboBox/QMenu/QToolTip) never inherit OS light/dark glare."""
+    pal = QPalette()
+    is_dark = p.name == "dark"
+    hover_bg = QColor("#222736" if is_dark else "#F1F5F9")
+    pal.setColor(QPalette.ColorRole.Window, QColor(p.bg_window))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor(p.text_primary))
+    pal.setColor(QPalette.ColorRole.Base, QColor(p.bg_card))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor(p.bg_card_alt))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(p.bg_card))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor(p.text_primary))
+    pal.setColor(QPalette.ColorRole.Text, QColor(p.text_primary))
+    pal.setColor(QPalette.ColorRole.Button, QColor(p.bg_card))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor(p.text_primary))
+    pal.setColor(QPalette.ColorRole.Highlight, hover_bg)
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor(p.text_primary))
+    return pal
 
 
 class AmbientGlowShell(QWidget):
