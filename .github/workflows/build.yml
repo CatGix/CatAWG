@@ -1,0 +1,83 @@
+name: Build CatAWG (Windows & macOS)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Windows Installer (runs tests + PyInstaller + Inno Setup)
+        shell: powershell
+        run: |
+          cd src
+          powershell -ExecutionPolicy Bypass -File "build\build_installer.ps1"
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatAWG-Windows-x64
+          path: "src/dist/CatAWG_Setup.exe"
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create venv and install dependencies
+        run: |
+          python3 -m venv /tmp/catawg_mac_venv
+          /tmp/catawg_mac_venv/bin/pip install --upgrade pip
+          /tmp/catawg_mac_venv/bin/pip install -r "src/requirements.txt"
+
+      - name: Download Mihomo (darwin-arm64) and GeoIP/GeoSite if missing
+        run: |
+          cd src
+          mkdir -p assets/bin assets/geodata
+          if [ ! -f assets/bin/mihomo ]; then
+            TAG=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
+            curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-darwin-arm64-${TAG}.gz" -o /tmp/mihomo.gz
+            gunzip -c /tmp/mihomo.gz > assets/bin/mihomo
+            chmod +x assets/bin/mihomo
+          fi
+          if [ ! -f assets/geodata/geoip.dat ]; then
+            curl -fsSL "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat" -o assets/geodata/geoip.dat
+          fi
+          if [ ! -f assets/geodata/geosite.dat ]; then
+            curl -fsSL "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat" -o assets/geodata/geosite.dat
+          fi
+
+      - name: Run unit tests (macOS)
+        run: |
+          cd src
+          /tmp/catawg_mac_venv/bin/python -m unittest discover -s tests -t . -p "test_*.py" -v
+
+      - name: Build macOS .pkg installer
+        run: |
+          chmod +x "src/build/build_pkg.sh"
+          PYTHON_BIN=/tmp/catawg_mac_venv/bin/python \
+          PYINSTALLER_BIN=/tmp/catawg_mac_venv/bin/pyinstaller \
+          bash "src/build/build_pkg.sh"
+
+      - name: Upload macOS Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CatAWG-macOS-arm64
+          path: "src/dist/CatAWG-*.pkg"
