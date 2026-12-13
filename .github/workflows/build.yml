@@ -51,12 +51,15 @@ jobs:
         run: |
           cd src
           mkdir -p assets/bin assets/geodata
-          if [ ! -f assets/bin/mihomo ]; then
+          chmod +x assets/bin/mihomo 2>/dev/null || true
+          codesign --force --sign - assets/bin/mihomo 2>/dev/null || true
+          if ! ./assets/bin/mihomo -v >/dev/null 2>&1; then
             TAG=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
             curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-darwin-arm64-${TAG}.gz" -o /tmp/mihomo.gz
             gunzip -c /tmp/mihomo.gz > assets/bin/mihomo
+            chmod +x assets/bin/mihomo
+            codesign --force --sign - assets/bin/mihomo 2>/dev/null || true
           fi
-          chmod +x assets/bin/mihomo
           if [ ! -f assets/geodata/geoip.dat ]; then
             curl -fsSL "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat" -o assets/geodata/geoip.dat
           fi
