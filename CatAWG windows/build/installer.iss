@@ -1,9 +1,9 @@
-; Inno Setup 6 script for CatAWG Windows 11 Network Gateway (v1.01)
+; Inno Setup 6 script for CatAWG Windows 11 Network Gateway (v1.02)
 ; Produces: dist\CatAWG_Setup.exe
 
 #define MyAppName "CatAWG"
-#define MyAppVersion "1.01"
-#define MyAppPublisher "CatAWG"
+#define MyAppVersion "1.02"
+#define MyAppPublisher "Oleg"
 #define MyAppExeName "CatAWG.exe"
 #define MyAppDescription "CatAWG — Split-Tunneling Gateway for AmneziaVPN"
 
@@ -13,7 +13,12 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.0.1.0
+VersionInfoVersion=1.0.2.0
+VersionInfoCompany=Oleg
+VersionInfoDescription={#MyAppDescription}
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoCopyright=Copyright (c) 2026 Oleg
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes

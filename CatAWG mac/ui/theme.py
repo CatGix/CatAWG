@@ -488,7 +488,7 @@ def build_stylesheet(p: ThemePalette) -> str:
         border-color: {p.accent};
         {check_img_css}
     }}
-    QScrollArea {{
+    QScrollArea, QScrollArea > QWidget > QWidget, QWidget#qt_scrollarea_viewport {{
         border: none;
         background-color: transparent;
     }}

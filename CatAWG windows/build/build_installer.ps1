@@ -57,7 +57,13 @@ Write-Host "`n[Сборка] Установка зависимостей (PySide
 & $venvPython -m pip install --upgrade pip
 & $venvPython -m pip install -r requirements.txt
 
-# Step 3: Run unit tests
+# Step 3: Compile-check all Python modules & run unit tests
+Write-Host "`n[Сборка] Проверка синтаксиса Python..." -ForegroundColor Yellow
+& $venvPython -m compileall -q main.py config_builder core network ui utils tests
+if ($LASTEXITCODE -ne 0) {
+    throw "Ошибка синтаксиса в Python-файлах!"
+}
+
 if (-not $SkipTests) {
     Write-Host "`n[Сборка] Запуск юнит-тестов..." -ForegroundColor Yellow
     & $venvPython -m unittest discover -s tests -v

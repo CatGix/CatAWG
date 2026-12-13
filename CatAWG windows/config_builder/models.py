@@ -7,11 +7,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
-from utils.formatting import normalize_cidr, normalize_process_name, sanitize_domain
+from utils.formatting import is_cidr, is_ip_address, normalize_cidr, normalize_process_name, sanitize_domain
 
 DEFAULT_GEOIP_URL = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
 DEFAULT_GEOSITE_URL = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
 DEFAULT_MIHOMO_REPO = "MetaCubeX/mihomo"
+MAX_ROUTING_LISTS = 10
+MAX_LIST_ENTRIES = 100
 
 
 class RoutingMode(str, Enum):
@@ -24,25 +26,25 @@ class RoutingMode(str, Enum):
     @property
     def title_ru(self) -> str:
         return {
-            RoutingMode.SPLIT_RU_VPN: "Разделение: RU напрямую + зарубежный через VPN",
-            RoutingMode.ALL_VPN: "Всё через AmneziaVPN",
-            RoutingMode.ALL_DIRECT: "Всё через RU-трафик (напрямую)",
+            RoutingMode.SPLIT_RU_VPN: "AmneziaVPN + RU",
+            RoutingMode.ALL_VPN: "AmneziaVPN + маршруты",
+            RoutingMode.ALL_DIRECT: "RU + маршруты",
         }[self]
 
     @property
     def short_label_ru(self) -> str:
         return {
-            RoutingMode.SPLIT_RU_VPN: "RU + VPN (Разделение)",
-            RoutingMode.ALL_VPN: "Всё через VPN",
-            RoutingMode.ALL_DIRECT: "Всё напрямую (RU)",
+            RoutingMode.SPLIT_RU_VPN: "AmneziaVPN + RU",
+            RoutingMode.ALL_VPN: "AmneziaVPN + маршруты",
+            RoutingMode.ALL_DIRECT: "RU + маршруты",
         }[self]
 
     @property
     def short_label_en(self) -> str:
         return {
-            RoutingMode.SPLIT_RU_VPN: "RU + VPN (Split)",
-            RoutingMode.ALL_VPN: "All via VPN",
-            RoutingMode.ALL_DIRECT: "All Direct (RU)",
+            RoutingMode.SPLIT_RU_VPN: "AmneziaVPN + RU",
+            RoutingMode.ALL_VPN: "AmneziaVPN + routes",
+            RoutingMode.ALL_DIRECT: "RU + routes",
         }[self]
 
 
@@ -127,6 +129,12 @@ class RoutingRule:
     comment: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.rule_type, RuleType):
+            self.rule_type = RuleType(str(self.rule_type))
+        if not isinstance(self.target, StreamType):
+            self.target = StreamType(str(self.target))
+
     def to_mihomo_rule(self) -> str:
         if self.rule_type == RuleType.IP_CIDR:
             return f"IP-CIDR,{self.value},{self.target.value},no-resolve"
@@ -166,6 +174,110 @@ class RoutingRule:
         )
 
 
+def _classify_list_entry(raw: str) -> tuple[RuleType, str]:
+    """Classify a single domain, IP/CIDR, or process entry and normalize it."""
+    text = raw.split("#", 1)[0].strip()
+    if not text:
+        raise ValueError("empty")
+    if is_ip_address(text) or is_cidr(text):
+        return RuleType.IP_CIDR, normalize_cidr(text)
+    if text.lower().endswith((".exe", ".app")):
+        return RuleType.PROCESS_NAME, normalize_process_name(text)
+    return RuleType.DOMAIN_SUFFIX, sanitize_domain(text)
+
+
+def parse_routing_list_entries(lines: list[str]) -> tuple[list[str], int, int, list[str]]:
+    """Parse multiline domain/IP entries into deduplicated normalized strings plus counts."""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    domain_count = 0
+    ip_count = 0
+    invalid: list[str] = []
+
+    for raw in lines:
+        stripped = raw.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        try:
+            rt, clean = _classify_list_entry(stripped)
+        except ValueError:
+            invalid.append(stripped)
+            continue
+        key = clean.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(clean)
+        if rt == RuleType.IP_CIDR:
+            ip_count += 1
+        elif rt in (RuleType.DOMAIN, RuleType.DOMAIN_SUFFIX):
+            domain_count += 1
+    return normalized, domain_count, ip_count, invalid
+
+
+@dataclass
+class RoutingList:
+    """Named bulk routing list containing domains and IP/CIDR entries."""
+
+    name: str
+    entries: list[str] = field(default_factory=list)
+    target: StreamType = StreamType.TUNNEL_1
+    enabled: bool = True
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.target, StreamType):
+            self.target = StreamType(str(self.target))
+
+    def counts(self) -> tuple[int, int]:
+        """Return (domain_count, ip_count) for valid entries in this list."""
+        _, domains, ips, _ = parse_routing_list_entries(self.entries)
+        return domains, ips
+
+    def to_routing_rules(self) -> list[RoutingRule]:
+        """Expand this list into individual RoutingRule objects for Mihomo config generation."""
+        if not self.enabled:
+            return []
+        result: list[RoutingRule] = []
+        for entry in self.entries:
+            try:
+                rt, clean = _classify_list_entry(entry)
+            except ValueError:
+                continue
+            result.append(
+                RoutingRule(
+                    rule_type=rt,
+                    value=clean,
+                    target=self.target,
+                    enabled=True,
+                    id=f"{self.id}_{len(result)}",
+                )
+            )
+        return result
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "entries": list(self.entries),
+            "target": self.target.value,
+            "enabled": self.enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "RoutingList":
+        raw_entries = [str(e) for e in (data.get("entries") or []) if str(e).strip()]
+        normalized, _, _, _ = parse_routing_list_entries(raw_entries)
+        normalized = normalized[:MAX_LIST_ENTRIES]
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:10]),
+            name=str(data.get("name") or "Список").strip() or "Список",
+            entries=normalized,
+            target=StreamType(data.get("target", StreamType.TUNNEL_1.value)),
+            enabled=bool(data.get("enabled", True)),
+        )
+
+
 @dataclass
 class AppConfig:
     """Persistent configuration state of CatAWG."""
@@ -175,10 +287,9 @@ class AppConfig:
     tunnel_2_id: Optional[str] = None
     profiles: list[TunnelProfile] = field(default_factory=list)
     rules: list[RoutingRule] = field(default_factory=list)
+    routing_lists: list[RoutingList] = field(default_factory=list)
     default_stream: StreamType = StreamType.TUNNEL_1
     ru_preset_enabled: bool = True
-    bypass_steam: bool = True
-    bypass_torrents: bool = True
     selected_interface: str = "AUTO"
     intercept_external_vpn: bool = True
     external_vpn_adapter: str = "AUTO"
@@ -205,6 +316,8 @@ class AppConfig:
     tcp_concurrent: bool = False
     geoip_url: str = DEFAULT_GEOIP_URL
     geosite_url: str = DEFAULT_GEOSITE_URL
+    last_core_check_ts: float = 0.0
+    last_geo_update_ts: float = 0.0
 
     def get_profile(self, profile_id: Optional[str]) -> Optional[TunnelProfile]:
         if not profile_id:
@@ -222,6 +335,15 @@ class AppConfig:
     def tunnel_2(self) -> Optional[TunnelProfile]:
         return self.get_profile(self.tunnel_2_id)
 
+    @property
+    def effective_rules(self) -> list[RoutingRule]:
+        """Combined active rules from named RoutingLists followed by individual rules."""
+        combined: list[RoutingRule] = []
+        for rlist in self.routing_lists:
+            combined.extend(rlist.to_routing_rules())
+        combined.extend(self.rules)
+        return combined
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "routing_mode": self.routing_mode.value,
@@ -229,10 +351,9 @@ class AppConfig:
             "tunnel_2_id": self.tunnel_2_id,
             "profiles": [p.to_dict() for p in self.profiles],
             "rules": [r.to_dict() for r in self.rules],
+            "routing_lists": [rl.to_dict() for rl in self.routing_lists],
             "default_stream": self.default_stream.value,
             "ru_preset_enabled": self.ru_preset_enabled,
-            "bypass_steam": self.bypass_steam,
-            "bypass_torrents": self.bypass_torrents,
             "selected_interface": self.selected_interface,
             "intercept_external_vpn": self.intercept_external_vpn,
             "external_vpn_adapter": self.external_vpn_adapter,
@@ -258,6 +379,8 @@ class AppConfig:
             "tcp_concurrent": self.tcp_concurrent,
             "geoip_url": self.geoip_url,
             "geosite_url": self.geosite_url,
+            "last_core_check_ts": self.last_core_check_ts,
+            "last_geo_update_ts": self.last_geo_update_ts,
         }
 
     @classmethod
@@ -277,6 +400,15 @@ class AppConfig:
                     rules.append(RoutingRule.from_dict(r))
                 except (KeyError, ValueError, TypeError):
                     continue
+
+        routing_lists: list[RoutingList] = []
+        for rl in (data.get("routing_lists") or []):
+            if isinstance(rl, dict):
+                try:
+                    routing_lists.append(RoutingList.from_dict(rl))
+                except (KeyError, ValueError, TypeError):
+                    continue
+        routing_lists = routing_lists[:MAX_ROUTING_LISTS]
 
         mode_raw = data.get("routing_mode", RoutingMode.SPLIT_RU_VPN.value)
         try:
@@ -301,10 +433,9 @@ class AppConfig:
             tunnel_2_id=data.get("tunnel_2_id"),
             profiles=profiles,
             rules=rules,
+            routing_lists=routing_lists,
             default_stream=default_stream,
             ru_preset_enabled=bool(data.get("ru_preset_enabled", True)),
-            bypass_steam=bool(data.get("bypass_steam", True)),
-            bypass_torrents=bool(data.get("bypass_torrents", True)),
             selected_interface=str(data.get("selected_interface", "AUTO")),
             intercept_external_vpn=bool(data.get("intercept_external_vpn", True)),
             external_vpn_adapter=str(data.get("external_vpn_adapter", "AUTO")),
@@ -330,4 +461,6 @@ class AppConfig:
             tcp_concurrent=bool(data.get("tcp_concurrent", False)),
             geoip_url=str(data.get("geoip_url", DEFAULT_GEOIP_URL) or DEFAULT_GEOIP_URL),
             geosite_url=str(data.get("geosite_url", DEFAULT_GEOSITE_URL) or DEFAULT_GEOSITE_URL),
+            last_core_check_ts=float(data.get("last_core_check_ts", 0.0) or 0.0),
+            last_geo_update_ts=float(data.get("last_geo_update_ts", 0.0) or 0.0),
         )

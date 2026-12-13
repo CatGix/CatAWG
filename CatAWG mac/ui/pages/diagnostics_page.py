@@ -173,9 +173,10 @@ class DiagnosticsPage(QWidget):
         self._autoscroll_chk.setChecked(True)
         log_toolbar.addWidget(self._autoscroll_chk)
 
-        self._logs_paused = False
-        self._pause_btn = QPushButton("⏸ Пауза")
+        self._logs_paused = True
+        self._pause_btn = QPushButton("▶ Включить логи")
         self._pause_btn.setCheckable(True)
+        self._pause_btn.setChecked(True)
         self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pause_btn.toggled.connect(self._on_pause_toggled)
         log_toolbar.addWidget(self._pause_btn)
@@ -363,13 +364,13 @@ class DiagnosticsPage(QWidget):
         en = get_language() == "en"
         p = self._palette
         if self._logs_paused:
-            self._pause_btn.setText("▶ Resume" if en else "▶ Продолжить")
+            self._pause_btn.setText("▶ Start Logs" if en else "▶ Включить логи")
             self._pause_btn.setStyleSheet(
                 f"background-color: {p.warning_bg}; color: {p.warning}; "
                 f"border: 1px solid {p.warning}; border-radius: 7px; padding: 0 10px; font-weight: 700;"
             )
         else:
-            self._pause_btn.setText("⏸ Pause" if en else "⏸ Пауза")
+            self._pause_btn.setText("⏸ Stop Logs" if en else "⏸ Остановить логи")
             self._pause_btn.setStyleSheet("")
 
     def append_log(self, level: str, message: str) -> None:

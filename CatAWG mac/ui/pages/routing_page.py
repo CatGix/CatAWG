@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import sys
-
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -25,7 +26,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config_builder.models import AppConfig, RoutingMode, RoutingRule, RuleType, StreamType
+from config_builder.models import (
+    MAX_ROUTING_LISTS,
+    AppConfig,
+    RoutingList,
+    RoutingMode,
+    RoutingRule,
+    RuleType,
+    StreamType,
+    parse_routing_list_entries,
+)
 from ui.theme import ThemePalette
 from ui.widgets.flow_layout import FlowLayout
 from utils.formatting import normalize_cidr, normalize_process_name, sanitize_domain
@@ -197,10 +207,17 @@ class RoutingPage(QWidget):
         self._sub_stack = QStackedWidget()
         root.addWidget(self._sub_stack, 1)
 
-        # ---- Tab 0: 3 Modes + optional exceptions ----
+        # ---- Tab 0: 3 Modes + routing lists (scrollable so up to 10 lists grow downward cleanly) ----
+        modes_scroll = QScrollArea()
+        modes_scroll.setWidgetResizable(True)
+        modes_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        modes_scroll.viewport().setAutoFillBackground(False)
+        modes_scroll.viewport().setStyleSheet("background: transparent;")
+
         modes_page = QWidget()
+        modes_page.setObjectName("PageCanvas")
         m_layout = QVBoxLayout(modes_page)
-        m_layout.setContentsMargins(0, 0, 0, 0)
+        m_layout.setContentsMargins(0, 0, 6, 8)
         m_layout.setSpacing(14)
 
         modes_spec = [
@@ -276,59 +293,34 @@ class RoutingPage(QWidget):
         m_layout.addWidget(dns_card)
 
         exc_header = QHBoxLayout()
-        self._exc_title = QLabel("Личные исключения для Режима 1 (опционально)")
+        exc_header.setSpacing(10)
+        self._exc_title = QLabel("Личные списки маршрутизации")
         self._exc_title.setObjectName("SectionTitle")
         self._exc_title.setWordWrap(True)
-        exc_header.addWidget(self._exc_title, 1)
+        exc_header.addWidget(self._exc_title)
+
+        self._lists_count_lbl = QLabel(f"0 / {MAX_ROUTING_LISTS}")
+        self._lists_count_lbl.setObjectName("MutedLabel")
+        exc_header.addWidget(self._lists_count_lbl)
+        exc_header.addStretch(1)
+
+        self._create_list_btn = QPushButton("＋ Создать список")
+        self._create_list_btn.setObjectName("PrimaryButton")
+        self._create_list_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._create_list_btn.clicked.connect(lambda: self._open_list_dialog(None))
+        exc_header.addWidget(self._create_list_btn)
         m_layout.addLayout(exc_header)
 
-        add_card = QFrame()
-        add_card.setObjectName("Card")
-        add_row = FlowLayout(add_card, margin=12, h_spacing=8, v_spacing=8)
-
-        self._type_combo = QComboBox()
-        self._type_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        for rt in (RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN, RuleType.IP_CIDR, RuleType.PROCESS_NAME):
-            self._type_combo.addItem(rt.label_ru, rt)
-        self._type_combo.currentIndexChanged.connect(self._on_rule_type_changed)
-        add_row.addWidget(self._type_combo)
-
-        self._val_input = QLineEdit()
-        self._val_input.setMinimumWidth(150)
-        self._val_input.setPlaceholderText("Например: site.com или game.exe")
-        self._val_input.returnPressed.connect(self._add_exception)
-        add_row.addWidget(self._val_input)
-
-        self._browse_btn = QPushButton("Выбрать .exe")
-        self._browse_btn.clicked.connect(self._pick_exe)
-        self._browse_btn.hide()
-        add_row.addWidget(self._browse_btn)
-
-        self._target_combo = QComboBox()
-        self._target_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._target_combo.setMinimumContentsLength(10)
-        self._target_combo.addItem("Напрямую (RU)", StreamType.DIRECT)
-        self._target_combo.addItem("Через AmneziaVPN", StreamType.TUNNEL_1)
-        add_row.addWidget(self._target_combo)
-
-        self._add_btn = QPushButton("＋ Добавить")
-        self._add_btn.setObjectName("PrimaryButton")
-        self._add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._add_btn.clicked.connect(self._add_exception)
-        add_row.addWidget(self._add_btn)
-        m_layout.addWidget(add_card)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
         self._list_container = QWidget()
+        self._list_container.setObjectName("PageCanvas")
         self._list_layout = QVBoxLayout(self._list_container)
-        self._list_layout.setContentsMargins(0, 0, 4, 0)
-        self._list_layout.setSpacing(6)
-        self._list_layout.addStretch()
-        scroll.setWidget(self._list_container)
-        m_layout.addWidget(scroll, 1)
+        self._list_layout.setContentsMargins(0, 0, 0, 0)
+        self._list_layout.setSpacing(8)
+        m_layout.addWidget(self._list_container)
+        m_layout.addStretch(1)
 
-        self._sub_stack.addWidget(modes_page)
+        modes_scroll.setWidget(modes_page)
+        self._sub_stack.addWidget(modes_scroll)
 
         # ---- Tab 1: Read-Only YAML Viewer ----
         yaml_page = QFrame()
@@ -442,59 +434,170 @@ class RoutingPage(QWidget):
             self._config.direct_dns_mode = str(val)
             self.config_changed.emit()
 
-    def _on_rule_type_changed(self) -> None:
-        rt: RuleType = self._type_combo.currentData()
-        self._browse_btn.setVisible(rt == RuleType.PROCESS_NAME)
+    @staticmethod
+    def _validate_rule_value(rt: RuleType, raw: str) -> str:
+        if rt in (RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN):
+            return sanitize_domain(raw)
+        if rt == RuleType.IP_CIDR:
+            return normalize_cidr(raw)
+        return normalize_process_name(raw)
 
-    def _pick_exe(self) -> None:
-        if sys.platform == "darwin":
-            path = QFileDialog.getExistingDirectory(
+    @staticmethod
+    def _format_list_counts(domains: int, ips: int, invalid: int = 0, en: bool = False) -> str:
+        parts: list[str] = []
+        if domains:
+            parts.append(f"{domains} domains" if en else f"{domains} домен.")
+        if ips:
+            parts.append(f"{ips} IP/CIDR" if en else f"{ips} IP/подсетей")
+        if not parts:
+            parts.append("0 entries" if en else "0 записей")
+        if invalid:
+            parts.append(f"{invalid} invalid" if en else f"{invalid} с ошибкой")
+        return " • ".join(parts)
+
+    def _open_list_dialog(self, list_id: Optional[str] = None) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        p = self._palette
+
+        editing: Optional[RoutingList] = None
+        if list_id is not None:
+            editing = next((rl for rl in self._config.routing_lists if rl.id == list_id), None)
+            if editing is None:
+                return
+        elif len(self._config.routing_lists) >= MAX_ROUTING_LISTS:
+            QMessageBox.information(
                 self,
-                "Выберите приложение (.app)",
-                "/Applications",
-                QFileDialog.Option.DontResolveSymlinks,
+                "List limit" if en else "Ограничение списков",
+                f"Maximum {MAX_ROUTING_LISTS} routing lists." if en else f"Можно создать не более {MAX_ROUTING_LISTS} списков.",
             )
-            if not path:
-                path, _ = QFileDialog.getOpenFileName(
-                    self,
-                    "Выберите приложение или бинарник",
-                    "/Applications",
-                    "Приложения macOS (*.app);;Все файлы (*)",
-                )
-        else:
-            path, _ = QFileDialog.getOpenFileName(self, "Выберите программу", "", "Программы Windows (*.exe)")
-        if path:
-            self._val_input.setText(normalize_process_name(path))
-
-    def _add_exception(self) -> None:
-        raw = self._val_input.text().strip()
-        if not raw:
-            return
-        rt: RuleType = self._type_combo.currentData()
-        target: StreamType = self._target_combo.currentData()
-
-        try:
-            if rt in (RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN):
-                val = sanitize_domain(raw)
-            elif rt == RuleType.IP_CIDR:
-                val = normalize_cidr(raw)
-            else:
-                val = normalize_process_name(raw)
-        except ValueError as exc:
-            QMessageBox.warning(self, "Некорректное правило", str(exc))
             return
 
-        existing = next(
-            (r for r in self._config.rules if r.rule_type == rt and r.value.lower() == val.lower()),
-            None,
+        dlg = QDialog(self)
+        dlg.setModal(True)
+        dlg.setWindowTitle(
+            ("Edit List" if editing else "New List")
+            if en else
+            ("Редактировать список" if editing else "Новый список")
         )
-        if existing:
-            existing.target = target
-            existing.enabled = True
-        else:
-            self._config.rules.insert(0, RoutingRule(rule_type=rt, value=val, target=target))
+        dlg.setMinimumWidth(500)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
 
-        self._val_input.clear()
+        top_row = QHBoxLayout()
+        hdr_lbl = QLabel(dlg.windowTitle())
+        hdr_lbl.setStyleSheet("font-size: 16px; font-weight: 700;")
+        top_row.addWidget(hdr_lbl, 1)
+
+        stats_lbl = QLabel("0 entries" if en else "0 записей")
+        stats_lbl.setStyleSheet(
+            f"color: {p.accent}; background-color: {p.bg_card_alt}; "
+            f"border: 1px solid {p.border}; border-radius: 6px; padding: 3px 9px; font-size: 12px; font-weight: 700;"
+        )
+        top_row.addWidget(stats_lbl)
+        layout.addLayout(top_row)
+
+        name_lbl = QLabel("List name" if en else "Название списка")
+        name_lbl.setObjectName("MutedLabel")
+        layout.addWidget(name_lbl)
+
+        name_edit = QLineEdit(editing.name if editing else "")
+        name_edit.setPlaceholderText("e.g.: YouTube & Streaming" if en else "Например: YouTube и стриминг")
+        layout.addWidget(name_edit)
+
+        entries_lbl = QLabel(
+            "Domains and IP/CIDR (one per line)"
+            if en else
+            "Домены и IP/подсети (по одному в строке)"
+        )
+        entries_lbl.setObjectName("MutedLabel")
+        layout.addWidget(entries_lbl)
+
+        entries_edit = QPlainTextEdit("\n".join(editing.entries) if editing else "")
+        entries_edit.setPlaceholderText("youtube.com\ngooglevideo.com\n142.250.0.0/15")
+        entries_edit.setMinimumHeight(190)
+        layout.addWidget(entries_edit)
+
+        def _recount() -> None:
+            _, d_cnt, ip_cnt, inv = parse_routing_list_entries(entries_edit.toPlainText().splitlines())
+            stats_lbl.setText(self._format_list_counts(d_cnt, ip_cnt, len(inv), en=en))
+            if inv:
+                stats_lbl.setStyleSheet(
+                    f"color: {p.danger}; background-color: {p.danger_bg}; "
+                    f"border: 1px solid {p.danger}; border-radius: 6px; padding: 3px 9px; font-size: 12px; font-weight: 700;"
+                )
+            else:
+                stats_lbl.setStyleSheet(
+                    f"color: {p.accent}; background-color: {p.bg_card_alt}; "
+                    f"border: 1px solid {p.border}; border-radius: 6px; padding: 3px 9px; font-size: 12px; font-weight: 700;"
+                )
+
+        entries_edit.textChanged.connect(_recount)
+        _recount()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn:
+            save_btn.setText("Save" if en else "Сохранить")
+            save_btn.setObjectName("PrimaryButton")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn:
+            cancel_btn.setText("Cancel" if en else "Отмена")
+        buttons.rejected.connect(dlg.reject)
+
+        def _on_save() -> None:
+            normalized, _, _, invalid = parse_routing_list_entries(entries_edit.toPlainText().splitlines())
+            if invalid:
+                preview = ", ".join(invalid[:4]) + ("..." if len(invalid) > 4 else "")
+                QMessageBox.warning(
+                    dlg,
+                    "Invalid entries" if en else "Некорректные строки",
+                    (f"Check these entries: {preview}" if en else f"Проверьте эти строки: {preview}"),
+                )
+                return
+            if not normalized:
+                QMessageBox.warning(
+                    dlg,
+                    "Empty list" if en else "Пустой список",
+                    "Add at least one domain or IP/CIDR." if en else "Добавьте хотя бы один домен или IP/подсеть.",
+                )
+                return
+            default_name = f"List {len(self._config.routing_lists) + 1}" if en else f"Список {len(self._config.routing_lists) + 1}"
+            clean_name = name_edit.text().strip() or default_name
+            if editing is not None:
+                editing.name = clean_name
+                editing.entries = normalized
+            else:
+                self._config.routing_lists.append(RoutingList(name=clean_name, entries=normalized, target=StreamType.TUNNEL_1))
+            dlg.accept()
+
+        buttons.accepted.connect(_on_save)
+        layout.addWidget(buttons)
+        dlg.setStyleSheet(f"QDialog {{ background-color: {p.bg_window}; color: {p.text_primary}; }}")
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_exceptions()
+            self.config_changed.emit()
+
+    def _toggle_list_enabled(self, list_id: str, checked: bool) -> None:
+        for rl in self._config.routing_lists:
+            if rl.id == list_id:
+                rl.enabled = bool(checked)
+                break
+        self.refresh_exceptions()
+        self.config_changed.emit()
+
+    def _toggle_list_target(self, list_id: str, new_target: StreamType) -> None:
+        for rl in self._config.routing_lists:
+            if rl.id == list_id:
+                rl.target = new_target
+                break
+        self.refresh_exceptions()
+        self.config_changed.emit()
+
+    def _delete_list(self, list_id: str) -> None:
+        self._config.routing_lists = [rl for rl in self._config.routing_lists if rl.id != list_id]
         self.refresh_exceptions()
         self.config_changed.emit()
 
@@ -506,73 +609,279 @@ class RoutingPage(QWidget):
         self.refresh_exceptions()
         self.config_changed.emit()
 
+    def _edit_rule(self, rule_id: str) -> None:
+        rule = next((r for r in self._config.rules if r.id == rule_id), None)
+        if rule is None:
+            return
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        p = self._palette
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit Rule" if en else "Редактировать маршрут")
+        dlg.setMinimumWidth(420)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        type_cb = QComboBox()
+        for rt in (RuleType.DOMAIN_SUFFIX, RuleType.DOMAIN, RuleType.IP_CIDR, RuleType.PROCESS_NAME):
+            type_cb.addItem(rt.label_en if en else rt.label_ru, rt)
+        for idx in range(type_cb.count()):
+            if RuleType(str(type_cb.itemData(idx))) == rule.rule_type:
+                type_cb.setCurrentIndex(idx)
+                break
+        form.addRow("Type:" if en else "Тип:", type_cb)
+
+        val_row = QHBoxLayout()
+        val_row.setSpacing(6)
+        val_edit = QLineEdit(rule.value)
+        val_row.addWidget(val_edit, 1)
+
+        browse_btn = QPushButton("..." if en else "Обзор")
+        browse_btn.setFixedHeight(32)
+        browse_btn.setVisible(rule.rule_type == RuleType.PROCESS_NAME)
+        val_row.addWidget(browse_btn)
+        form.addRow("Address:" if en else "Адрес:", val_row)
+
+        def _sync_browse() -> None:
+            cur_rt = RuleType(str(type_cb.currentData()))
+            browse_btn.setVisible(cur_rt == RuleType.PROCESS_NAME)
+
+        def _pick() -> None:
+            path, _ = QFileDialog.getOpenFileName(dlg, "Выберите программу", "", "Программы (*.exe);;Все файлы (*)")
+            if path:
+                val_edit.setText(normalize_process_name(path))
+
+        type_cb.currentIndexChanged.connect(_sync_browse)
+        browse_btn.clicked.connect(_pick)
+
+        target_cb = QComboBox()
+        target_cb.addItem("Direct (RU)" if en else "Напрямую (RU)", StreamType.DIRECT)
+        target_cb.addItem("Via AmneziaVPN" if en else "Через AmneziaVPN", StreamType.TUNNEL_1)
+        target_cb.setCurrentIndex(0 if rule.target == StreamType.DIRECT else 1)
+        form.addRow("Route:" if en else "Маршрут:", target_cb)
+
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn:
+            save_btn.setText("Save" if en else "Сохранить")
+            save_btn.setObjectName("PrimaryButton")
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn:
+            cancel_btn.setText("Cancel" if en else "Отмена")
+        buttons.rejected.connect(dlg.reject)
+
+        def _on_save() -> None:
+            raw = val_edit.text().strip()
+            new_rt = RuleType(str(type_cb.currentData()))
+            new_target = StreamType(str(target_cb.currentData()))
+            try:
+                clean_val = self._validate_rule_value(new_rt, raw)
+            except ValueError as exc:
+                QMessageBox.warning(dlg, "Invalid rule" if en else "Некорректное правило", str(exc))
+                return
+            rule.rule_type = new_rt
+            rule.value = clean_val
+            rule.target = new_target
+            dlg.accept()
+
+        buttons.accepted.connect(_on_save)
+        layout.addWidget(buttons)
+        dlg.setStyleSheet(f"QDialog {{ background-color: {p.bg_window}; color: {p.text_primary}; }}")
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_exceptions()
+            self.config_changed.emit()
+
     def _delete_rule(self, rule_id: str) -> None:
         self._config.rules = [r for r in self._config.rules if r.id != rule_id]
         self.refresh_exceptions()
         self.config_changed.emit()
 
     def refresh_exceptions(self) -> None:
-        while self._list_layout.count() > 1:
+        while self._list_layout.count() > 0:
             item = self._list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
+        from utils.i18n import get_language
+        en = get_language() == "en"
         p = self._palette
-        if not self._config.rules:
-            from utils.i18n import get_language
-            en = get_language() == "en"
+
+        list_count = len(self._config.routing_lists)
+        self._lists_count_lbl.setText(f"{list_count} / {MAX_ROUTING_LISTS}")
+        self._create_list_btn.setEnabled(list_count < MAX_ROUTING_LISTS)
+        if list_count >= MAX_ROUTING_LISTS:
+            self._create_list_btn.setToolTip(
+                f"Maximum {MAX_ROUTING_LISTS} lists reached" if en else f"Достигнут максимум: {MAX_ROUTING_LISTS} списков"
+            )
+        else:
+            self._create_list_btn.setToolTip("")
+
+        if not self._config.routing_lists and not self._config.rules:
             lbl = QLabel(
-                "No custom exceptions — built-in rules for the selected mode are active."
+                "No custom lists yet — click «＋ Create List» to add domains and IPs."
                 if en else
-                "Личных исключений нет — работают встроенные правила выбранного режима."
+                "Личных списков нет — нажмите «＋ Создать список», чтобы добавить домены и IP."
             )
             lbl.setObjectName("MutedLabel")
             lbl.setWordWrap(True)
             lbl.setMinimumWidth(0)
             lbl.setContentsMargins(6, 8, 6, 8)
-            self._list_layout.insertWidget(0, lbl)
+            self._list_layout.addWidget(lbl)
             return
 
-        from utils.i18n import get_language
-        en = get_language() == "en"
-        for idx, rule in enumerate(self._config.rules):
+        for rlist in self._config.routing_lists:
+            row_frame = QFrame()
+            row_frame.setObjectName("CardAlt")
+            row = QHBoxLayout(row_frame)
+            row.setContentsMargins(12, 9, 12, 9)
+            row.setSpacing(10)
+
+            chk = QCheckBox()
+            chk.setChecked(rlist.enabled)
+            chk.setCursor(Qt.CursorShape.PointingHandCursor)
+            chk.toggled.connect(lambda checked, lid=rlist.id: self._toggle_list_enabled(lid, checked))
+            row.addWidget(chk)
+
+            info_col = QVBoxLayout()
+            info_col.setContentsMargins(0, 0, 0, 0)
+            info_col.setSpacing(2)
+
+            name_lbl = QLabel(rlist.name)
+            name_color = p.text_primary if rlist.enabled else p.text_muted
+            name_lbl.setStyleSheet(f"font-weight: 700; font-size: 14px; color: {name_color}; background: transparent;")
+            info_col.addWidget(name_lbl)
+
+            d_cnt, ip_cnt = rlist.counts()
+            stats_lbl = QLabel(self._format_list_counts(d_cnt, ip_cnt, en=en))
+            stats_lbl.setStyleSheet(f"font-size: 12px; color: {p.text_muted}; background: transparent;")
+            info_col.addWidget(stats_lbl)
+            row.addLayout(info_col, 1)
+
+            for st, txt, fg, bg in (
+                (StreamType.DIRECT, "RU Traffic" if en else "RU-трафик", p.direct_color, p.direct_bg),
+                (StreamType.TUNNEL_1, "AmneziaVPN", p.tunnel1_color, p.tunnel1_bg),
+            ):
+                btn = QPushButton(txt)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setFixedHeight(30)
+                active = (rlist.target == st) or (st == StreamType.TUNNEL_1 and rlist.target == StreamType.TUNNEL_2)
+                if active:
+                    btn.setStyleSheet(
+                        f"background-color: {bg}; color: {fg}; border: 1.5px solid {fg}; "
+                        "border-radius: 7px; padding: 0 12px; font-weight: 700; font-size: 12px;"
+                    )
+                else:
+                    btn.setStyleSheet(
+                        f"background-color: transparent; color: {p.text_muted}; border: 1px solid {p.border}; "
+                        "border-radius: 7px; padding: 0 12px; font-size: 12px;"
+                    )
+                btn.clicked.connect(lambda _c=False, lid=rlist.id, s=st: self._toggle_list_target(lid, s))
+                row.addWidget(btn)
+
+            edit_btn = QPushButton("✎")
+            edit_btn.setFixedSize(32, 32)
+            edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            edit_btn.setToolTip("Edit list" if en else "Редактировать список")
+            edit_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {p.bg_card_alt}; color: {p.text_primary}; "
+                f"border: 1px solid {p.border_strong}; border-radius: 8px; padding: 0px; font-size: 16px; font-weight: 700; }}"
+                f"QPushButton:hover {{ color: {p.accent}; border-color: {p.accent}; background-color: {p.bg_card}; }}"
+            )
+            edit_btn.clicked.connect(lambda _c=False, lid=rlist.id: self._open_list_dialog(lid))
+            row.addWidget(edit_btn)
+
+            del_btn = QPushButton("✕")
+            del_btn.setFixedSize(32, 32)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setToolTip("Delete list" if en else "Удалить список")
+            del_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {p.bg_card_alt}; color: {p.danger}; "
+                f"border: 1px solid {p.border_strong}; border-radius: 8px; padding: 0px; font-size: 16px; font-weight: 700; }}"
+                f"QPushButton:hover {{ background-color: {p.danger_bg}; border-color: {p.danger}; }}"
+            )
+            del_btn.clicked.connect(lambda _c=False, lid=rlist.id: self._delete_list(lid))
+            row.addWidget(del_btn)
+
+            self._list_layout.addWidget(row_frame)
+
+        for rule in self._config.rules:
             row_frame = QFrame()
             row_frame.setObjectName("CardAlt")
             row = QHBoxLayout(row_frame)
             row.setContentsMargins(12, 7, 12, 7)
             row.setSpacing(10)
 
+            type_tag = {
+                RuleType.DOMAIN_SUFFIX: "Домен+" if not en else "Domain+",
+                RuleType.DOMAIN: "Домен" if not en else "Domain",
+                RuleType.IP_CIDR: "CIDR",
+                RuleType.PROCESS_NAME: ".exe",
+            }.get(rule.rule_type, rule.rule_type.value)
+            type_lbl = QLabel(type_tag)
+            type_lbl.setStyleSheet(
+                f"color: {p.text_muted}; background: transparent; border: 1px solid {p.border}; "
+                "border-radius: 5px; padding: 1px 6px; font-size: 11px; font-weight: 600;"
+            )
+            row.addWidget(type_lbl)
+
             val_lbl = QLabel(f"{rule.value}")
-            val_lbl.setStyleSheet("font-weight: 600;")
+            val_lbl.setStyleSheet(f"font-weight: 600; color: {p.text_primary}; background: transparent;")
             row.addWidget(val_lbl, 1)
 
             for st, txt, fg, bg in (
-                (StreamType.DIRECT, "Direct (RU)" if en else "Напрямую (RU)", p.direct_color, p.direct_bg),
-                (StreamType.TUNNEL_1, "Via VPN" if en else "Через VPN", p.tunnel1_color, p.tunnel1_bg),
+                (StreamType.DIRECT, "RU Traffic" if en else "RU-трафик", p.direct_color, p.direct_bg),
+                (StreamType.TUNNEL_1, "AmneziaVPN", p.tunnel1_color, p.tunnel1_bg),
             ):
                 btn = QPushButton(txt)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn.setFixedHeight(28)
+                btn.setFixedHeight(30)
                 active = (rule.target == st) or (st == StreamType.TUNNEL_1 and rule.target == StreamType.TUNNEL_2)
                 if active:
                     btn.setStyleSheet(
                         f"background-color: {bg}; color: {fg}; border: 1.5px solid {fg}; "
-                        "border-radius: 7px; padding: 0 10px; font-weight: 700; font-size: 12px;"
+                        "border-radius: 7px; padding: 0 12px; font-weight: 700; font-size: 12px;"
                     )
                 else:
                     btn.setStyleSheet(
                         f"background-color: transparent; color: {p.text_muted}; border: 1px solid {p.border}; "
-                        "border-radius: 7px; padding: 0 10px; font-size: 12px;"
+                        "border-radius: 7px; padding: 0 12px; font-size: 12px;"
                     )
                 btn.clicked.connect(lambda _c=False, rid=rule.id, s=st: self._toggle_rule_target(rid, s))
                 row.addWidget(btn)
 
+            edit_btn = QPushButton("✎")
+            edit_btn.setFixedSize(32, 32)
+            edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            edit_btn.setToolTip("Edit rule" if en else "Редактировать маршрут")
+            edit_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {p.bg_card_alt}; color: {p.text_primary}; "
+                f"border: 1px solid {p.border_strong}; border-radius: 8px; padding: 0px; font-size: 16px; font-weight: 700; }}"
+                f"QPushButton:hover {{ color: {p.accent}; border-color: {p.accent}; background-color: {p.bg_card}; }}"
+            )
+            edit_btn.clicked.connect(lambda _c=False, rid=rule.id: self._edit_rule(rid))
+            row.addWidget(edit_btn)
+
             del_btn = QPushButton("✕")
-            del_btn.setFixedSize(28, 28)
+            del_btn.setFixedSize(32, 32)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setToolTip("Delete rule" if en else "Удалить маршрут")
+            del_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {p.bg_card_alt}; color: {p.danger}; "
+                f"border: 1px solid {p.border_strong}; border-radius: 8px; padding: 0px; font-size: 16px; font-weight: 700; }}"
+                f"QPushButton:hover {{ background-color: {p.danger_bg}; border-color: {p.danger}; }}"
+            )
             del_btn.clicked.connect(lambda _c=False, rid=rule.id: self._delete_rule(rid))
             row.addWidget(del_btn)
 
-            self._list_layout.insertWidget(idx, row_frame)
+            self._list_layout.addWidget(row_frame)
 
     def retranslate_ui(self) -> None:
         from utils.i18n import get_language
@@ -645,15 +954,9 @@ class RoutingPage(QWidget):
         self._dns_combo.updateGeometry()
 
         self._exc_title.setText(
-            "Custom exceptions for Mode 1 (optional)"
+            "Custom routing lists"
             if en else
-            "Личные исключения для Режима 1 (опционально)"
+            "Личные списки маршрутизации"
         )
-        self._val_input.setPlaceholderText(
-            "e.g.: site.com or Telegram" if en else "Например: site.com или Telegram"
-        )
-        self._browse_btn.setText("Browse .app" if en else "Выбрать .app")
-        self._target_combo.setItemText(0, "Direct (RU)" if en else "Напрямую (RU)")
-        self._target_combo.setItemText(1, "Via AmneziaVPN" if en else "Через AmneziaVPN")
-        self._add_btn.setText("＋ Add" if en else "＋ Добавить")
+        self._create_list_btn.setText("＋ Create List" if en else "＋ Создать список")
         self.refresh_exceptions()

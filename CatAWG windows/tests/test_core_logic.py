@@ -385,63 +385,164 @@ class TestCatAWGThreeModes(unittest.TestCase):
         self.assertEqual(len(loaded_cfg.rules), 1)
         self.assertEqual(loaded_cfg.rules[0].value, "valid-example.org")
 
-    def test_v101_steam_lan_router_bypass_and_torrent_toggles(self) -> None:
-        """Steam (entire LAN via Valve AS32590 CIDRs/domains/ports) and Torrents toggle cleanly between DIRECT and VPN."""
-        # 1. Both checked (default): Steam & Torrents -> DIRECT-PHYSICAL
-        cfg_direct = AppConfig(
+    def test_custom_app_process_rules_and_no_builtin_game_presets(self) -> None:
+        """No built-in game/P2P presets are injected; users add apps explicitly as custom PROCESS-NAME rules."""
+        cfg = AppConfig(
             routing_mode=RoutingMode.SPLIT_RU_VPN,
             intercept_external_vpn=True,
-            bypass_steam=True,
-            bypass_torrents=True,
+            rules=[
+                RoutingRule(rule_type=RuleType.PROCESS_NAME, value="bf6.exe", target=StreamType.DIRECT),
+            ],
         )
-        res_direct = generate_mihomo_config(
-            app_config=cfg_direct,
+        res = generate_mihomo_config(
+            app_config=cfg,
             physical_interface="Ethernet 3",
             api_secret="sec",
             has_geodata=True,
             external_vpn_interface="AmneziaVPN",
             external_vpn_dns=["100.64.0.1"],
         )
-        parsed_d = yaml.safe_load(res_direct.yaml_text)
-        self.assertTrue(parsed_d["allow-lan"])
-        self.assertIn(f"IP-CIDR,155.133.224.0/19,{DIRECT_PHYSICAL_PROXY_NAME},no-resolve", parsed_d["rules"])
-        self.assertIn(f"DST-PORT,27000-27100,{DIRECT_PHYSICAL_PROXY_NAME}", parsed_d["rules"])
-        self.assertIn(f"DOMAIN-SUFFIX,steamcontent.com,{DIRECT_PHYSICAL_PROXY_NAME}", parsed_d["rules"])
-        self.assertIn(f"GEOSITE,steam,{DIRECT_PHYSICAL_PROXY_NAME}", parsed_d["rules"])
-        self.assertIn(f"PROCESS-NAME,qbittorrent.exe,{DIRECT_PHYSICAL_PROXY_NAME}", parsed_d["rules"])
-        self.assertIn(f"DST-PORT,6881-6889,{DIRECT_PHYSICAL_PROXY_NAME}", parsed_d["rules"])
+        parsed = yaml.safe_load(res.yaml_text)
+        self.assertTrue(parsed["allow-lan"])
+        self.assertIn(f"PROCESS-NAME,bf6.exe,{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
+        self.assertEqual(test_route("bf6.exe", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.DIRECT)
 
-        # Route tester confirms LAN Steam (raw Valve IP, CDN domain, game port) & Torrents go DIRECT
-        self.assertEqual(test_route("155.133.248.34", cfg_direct, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.DIRECT)
-        self.assertEqual(test_route("cache1.steamcontent.com", cfg_direct, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.DIRECT)
-        self.assertEqual(test_route("203.0.113.10:27015", cfg_direct, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.DIRECT)
-        self.assertEqual(test_route("qbittorrent.exe", cfg_direct, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.DIRECT)
-
-        # 2. Both unchecked: Steam & Torrents go strictly through TUNNEL-1 (VPN)
-        cfg_vpn = AppConfig.from_dict({**cfg_direct.to_dict(), "bypass_steam": False, "bypass_torrents": False})
-        self.assertFalse(cfg_vpn.bypass_steam)
-        self.assertFalse(cfg_vpn.bypass_torrents)
-        res_vpn = generate_mihomo_config(
-            app_config=cfg_vpn,
+    def test_routing_rule_str_enum_coercion_and_core_check_ts(self) -> None:
+        """RoutingRule coerces raw str from QVariant into Enum so generator never hits `'str' has no attribute 'value'`."""
+        rule = RoutingRule(rule_type="DOMAIN-SUFFIX", value="ggsel.net", target="DIRECT")  # type: ignore[arg-type]
+        self.assertIsInstance(rule.rule_type, RuleType)
+        self.assertIsInstance(rule.target, StreamType)
+        cfg = AppConfig(
+            routing_mode=RoutingMode.SPLIT_RU_VPN,
+            rules=[rule],
+            last_core_check_ts=1734000000.5,
+        )
+        res = generate_mihomo_config(
+            app_config=cfg,
             physical_interface="Ethernet 3",
             api_secret="sec",
             has_geodata=True,
             external_vpn_interface="AmneziaVPN",
             external_vpn_dns=["100.64.0.1"],
         )
-        parsed_v = yaml.safe_load(res_vpn.yaml_text)
-        self.assertIn("IP-CIDR,155.133.224.0/19,TUNNEL-1,no-resolve", parsed_v["rules"])
-        self.assertIn("DST-PORT,27000-27100,TUNNEL-1", parsed_v["rules"])
-        self.assertIn("DOMAIN-SUFFIX,steamcontent.com,TUNNEL-1", parsed_v["rules"])
-        self.assertIn("GEOSITE,steam,TUNNEL-1", parsed_v["rules"])
-        self.assertIn("PROCESS-NAME,qbittorrent.exe,TUNNEL-1", parsed_v["rules"])
-        self.assertIn("DST-PORT,6881-6889,TUNNEL-1", parsed_v["rules"])
+        parsed = yaml.safe_load(res.yaml_text)
+        self.assertIn(f"DOMAIN-SUFFIX,ggsel.net,{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
+        restored = AppConfig.from_dict(cfg.to_dict())
+        self.assertAlmostEqual(restored.last_core_check_ts, 1734000000.5)
 
-        # Route tester confirms Steam & Torrents now go via TUNNEL-1 (VPN)
-        self.assertEqual(test_route("155.133.248.34", cfg_vpn, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.TUNNEL_1)
-        self.assertEqual(test_route("cache1.steamcontent.com", cfg_vpn, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.TUNNEL_1)
-        self.assertEqual(test_route("203.0.113.10:27015", cfg_vpn, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.TUNNEL_1)
-        self.assertEqual(test_route("qbittorrent.exe", cfg_vpn, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.TUNNEL_1)
+    def test_mode_3_all_direct_with_vpn_exception(self) -> None:
+        """Mode 3 (ALL_DIRECT) must still apply user custom VPN exceptions before MATCH,DIRECT-PHYSICAL."""
+        cfg = AppConfig(
+            routing_mode=RoutingMode.ALL_DIRECT,
+            intercept_external_vpn=True,
+            rules=[RoutingRule(rule_type=RuleType.DOMAIN_SUFFIX, value="chatgpt.com", target=StreamType.TUNNEL_1)],
+        )
+        res = generate_mihomo_config(
+            app_config=cfg,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+            external_vpn_interface="AmneziaVPN",
+            external_vpn_dns=["100.64.0.1"],
+        )
+        parsed = yaml.safe_load(res.yaml_text)
+        ns_policy = parsed["dns"]["nameserver-policy"]
+        self.assertIn("+.chatgpt.com", ns_policy)
+        self.assertIn("udp://100.64.0.1:53#TUNNEL-1", ns_policy["+.chatgpt.com"])
+        rules = parsed["rules"]
+        self.assertIn("IP-CIDR,100.64.0.1/32,TUNNEL-1,no-resolve", rules)
+        idx_exc = rules.index("DOMAIN-SUFFIX,chatgpt.com,TUNNEL-1")
+        idx_match = rules.index(f"MATCH,{DIRECT_PHYSICAL_PROXY_NAME}")
+        self.assertLess(idx_exc, idx_match)
+        self.assertEqual(
+            test_route("chatgpt.com", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream,
+            StreamType.TUNNEL_1,
+        )
+        self.assertEqual(
+            test_route("vk.com", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream,
+            StreamType.DIRECT,
+        )
+
+    def test_routing_lists_bulk_parsing_counts_and_mode3_dns(self) -> None:
+        """RoutingList parses bulk domains + IPs, counts them, caps at 10, and routes DNS via AmneziaVPN."""
+        from config_builder.models import MAX_ROUTING_LISTS, RoutingList, parse_routing_list_entries
+
+        entries, d_cnt, ip_cnt, invalid = parse_routing_list_entries(
+            [
+                "youtube.com",
+                "https://googlevideo.com/videoplayback",
+                "# comment",
+                "142.250.0.0/15",
+                "8.8.4.4",
+                "invalid entry with spaces",
+            ]
+        )
+        self.assertEqual(d_cnt, 2)
+        self.assertEqual(ip_cnt, 2)
+        self.assertEqual(invalid, ["invalid entry with spaces"])
+        self.assertEqual(entries, ["youtube.com", "googlevideo.com", "142.250.0.0/15", "8.8.4.4/32"])
+
+        rlist = RoutingList(name="YouTube", entries=entries, target=StreamType.TUNNEL_1)
+        cfg = AppConfig(
+            routing_mode=RoutingMode.ALL_DIRECT,
+            intercept_external_vpn=True,
+            routing_lists=[rlist],
+        )
+        res = generate_mihomo_config(
+            app_config=cfg,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+            external_vpn_interface="AmneziaVPN",
+            external_vpn_dns=["100.64.0.1"],
+        )
+        parsed = yaml.safe_load(res.yaml_text)
+        self.assertIn("+.youtube.com", parsed["dns"]["nameserver-policy"])
+        self.assertIn("DOMAIN-SUFFIX,youtube.com,TUNNEL-1", parsed["rules"])
+        self.assertIn("IP-CIDR,142.250.0.0/15,TUNNEL-1,no-resolve", parsed["rules"])
+        self.assertEqual(
+            test_route("m.youtube.com", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream,
+            StreamType.TUNNEL_1,
+        )
+
+        # Cap at MAX_ROUTING_LISTS (10) and MAX_LIST_ENTRIES (100) on load
+        from config_builder.models import MAX_LIST_ENTRIES
+
+        self.assertEqual(MAX_LIST_ENTRIES, 100)
+        empty_list = RoutingList.from_dict({"name": "Empty", "entries": []})
+        self.assertEqual(empty_list.entries, [])
+
+        many = [RoutingList(name=f"L{i}", entries=["example.com"]).to_dict() for i in range(15)]
+        loaded = AppConfig.from_dict({"routing_lists": many})
+        self.assertEqual(len(loaded.routing_lists), MAX_ROUTING_LISTS)
+
+        big_list = RoutingList.from_dict({"name": "Big", "entries": [f"s{i}.example.com" for i in range(600)]})
+        self.assertEqual(len(big_list.entries), MAX_LIST_ENTRIES)
+
+    def test_traffic_stats_store_and_mb_gb_tb_formatting(self) -> None:
+        """TrafficStatsStore tracks RU/VPN deltas across 1h/1d/1m, resets cleanly, and formats MB/GB/TB."""
+        import tempfile
+        from pathlib import Path
+        from core.traffic_stats import TrafficStatsStore
+        from utils.formatting import format_traffic_mb_gb_tb
+
+        self.assertEqual(format_traffic_mb_gb_tb(0), "0 МБ")
+        self.assertEqual(format_traffic_mb_gb_tb(500 * 1024 * 1024), "500 МБ")
+        self.assertEqual(format_traffic_mb_gb_tb(2 * 1024 * 1024 * 1024), "2 ГБ")
+        self.assertEqual(format_traffic_mb_gb_tb(2 * 1024 * 1024 * 1024 * 1024), "2 ТБ")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "traffic_stats.json"
+            store = TrafficStatsStore(path=p)
+            store.record_delta(100, 50, 200, 80)
+            self.assertEqual(store.get_totals("1h"), (100, 50, 200, 80))
+            self.assertEqual(store.get_totals("1d"), (100, 50, 200, 80))
+            self.assertEqual(store.get_totals("1m"), (100, 50, 200, 80))
+            store.reset("1d")
+            self.assertEqual(store.get_totals("1d"), (0, 0, 0, 0))
+            self.assertEqual(store.get_totals("1m"), (100, 50, 200, 80))
+            store.reset("1m")
+            self.assertEqual(store.get_totals("1m"), (0, 0, 0, 0))
 
 
 if __name__ == "__main__":

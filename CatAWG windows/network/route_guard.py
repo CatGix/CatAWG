@@ -608,7 +608,7 @@ if ($env:NG_PHYS) {{
     }}
 }}
 if ($physFwdEnabled) {{
-    # Router / ICS / LAN gateway mode detected: keep Forwarding enabled on CatAWG so LAN clients (e.g. Steam on another PC) route through CatAWG!
+    # Router / ICS / LAN gateway mode detected: keep Forwarding enabled on CatAWG so LAN clients route through CatAWG!
     Set-NetIPInterface -InterfaceIndex $tun.ifIndex -AddressFamily IPv4 -InterfaceMetric {NETGATE_TUN_METRIC} -Forwarding Enabled -WeakHostSend Disabled -WeakHostReceive Disabled
 }} else {{
     if ($tun.Forwarding -eq 'Enabled' -or $tun.WeakHostSend -eq 'Enabled') {{

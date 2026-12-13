@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout
 
 from config_builder.models import StreamType
@@ -12,16 +12,32 @@ from ui.theme import ThemePalette
 from utils.formatting import format_latency, format_speed
 
 
+def _format_speed_bits(bytes_per_sec: float, en: bool = False) -> str:
+    """Format bytes/sec as bits/sec (bps / Kbps / Mbps)."""
+    bps = max(0.0, float(bytes_per_sec)) * 8.0
+    if bps < 1000.0:
+        return f"{int(bps)} bps" if en else f"{int(bps)} бит/с"
+    kbps = bps / 1000.0
+    if kbps < 1000.0:
+        return f"{kbps:.1f} Kbps" if en else f"{kbps:.1f} Кбит/с"
+    mbps = kbps / 1000.0
+    return f"{mbps:.1f} Mbps" if en else f"{mbps:.1f} Мбит/с"
+
+
 class StreamCard(QFrame):
     """Displays real-time latency, download/upload speeds, and active node for one stream."""
 
     ping_requested = Signal(object)  # StreamType
+    speed_unit_clicked = Signal()
 
     def __init__(self, stream: StreamType, palette: ThemePalette, parent=None) -> None:
         super().__init__(parent)
         self.stream = stream
         self._palette = palette
         self._latency_ms: Optional[int] = None
+        self._use_bits: bool = False
+        self._last_rx_bps: float = 0.0
+        self._last_tx_bps: float = 0.0
         self.setObjectName("Card")
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -69,10 +85,12 @@ class StreamCard(QFrame):
         self._node_label.setMinimumWidth(0)
         layout.addWidget(self._node_label)
 
-        # Speeds grid (Download / Upload)
-        speed_box = QFrame()
-        speed_box.setObjectName("CardAlt")
-        speed_layout = QHBoxLayout(speed_box)
+        # Speeds grid (Download / Upload) — clickable to switch MB/s <-> Mbps
+        self._speed_box = QFrame()
+        self._speed_box.setObjectName("CardAlt")
+        self._speed_box.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._speed_box.installEventFilter(self)
+        speed_layout = QHBoxLayout(self._speed_box)
         speed_layout.setContentsMargins(12, 10, 12, 10)
         speed_layout.setSpacing(12)
 
@@ -96,7 +114,7 @@ class StreamCard(QFrame):
 
         speed_layout.addLayout(dl_col, 1)
         speed_layout.addLayout(ul_col, 1)
-        layout.addWidget(speed_box)
+        layout.addWidget(self._speed_box)
 
         # Footer: active connections & role hint
         footer = QHBoxLayout()
@@ -134,7 +152,32 @@ class StreamCard(QFrame):
         self._latency_btn.setToolTip(
             "Click to measure ping" if en else "Нажмите, чтобы проверить пинг"
         )
+        self._speed_box.setToolTip(
+            "Click to switch B/s ↔ Mbps" if en else "Нажмите, чтобы переключить МБ/с ⇄ Мбит/с"
+        )
+        self._refresh_speeds()
         self.set_latency(self._latency_ms)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self._speed_box and event.type() == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.speed_unit_clicked.emit()
+                return True
+        return super().eventFilter(watched, event)
+
+    def set_use_bits(self, use_bits: bool) -> None:
+        self._use_bits = bool(use_bits)
+        self._refresh_speeds()
+
+    def _refresh_speeds(self) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        if self._use_bits:
+            self._dl_val.setText(_format_speed_bits(self._last_rx_bps, en=en))
+            self._ul_val.setText(_format_speed_bits(self._last_tx_bps, en=en))
+        else:
+            self._dl_val.setText(format_speed(self._last_rx_bps))
+            self._ul_val.setText(format_speed(self._last_tx_bps))
 
     def _stream_colors(self) -> tuple[str, str]:
         p = self._palette
@@ -161,8 +204,9 @@ class StreamCard(QFrame):
         from utils.i18n import get_language
         en = get_language() == "en"
         self._conn_count = connections
-        self._dl_val.setText(format_speed(rx_bps))
-        self._ul_val.setText(format_speed(tx_bps))
+        self._last_rx_bps = rx_bps
+        self._last_tx_bps = tx_bps
+        self._refresh_speeds()
         self._conn_label.setText(f"Connections: {connections}" if en else f"Соединений: {connections}")
 
     def set_latency_probing(self) -> None:

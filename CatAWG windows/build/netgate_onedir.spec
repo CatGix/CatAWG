@@ -61,6 +61,7 @@ exe = EXE(
     disable_windowed_traceback=False,
     target_arch="x86_64",
     icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
+    version=str(ROOT / "build" / "version_info.txt"),
     manifest=str(ROOT / "build" / "app.manifest"),
     uac_admin=True,
 )

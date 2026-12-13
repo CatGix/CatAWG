@@ -49,14 +49,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "tray_tip_stopped": {"ru": "CatAWG — Остановлен", "en": "CatAWG — Stopped"},
     # Modes
     "mode_split_title": {
-        "ru": "Разделение: RU напрямую + зарубежный через VPN",
-        "en": "Split: RU Direct + Foreign via VPN",
+        "ru": "AmneziaVPN + RU",
+        "en": "AmneziaVPN + RU",
     },
-    "mode_all_vpn_title": {"ru": "Всё через AmneziaVPN", "en": "All via AmneziaVPN"},
-    "mode_all_direct_title": {"ru": "Всё через RU-трафик (напрямую)", "en": "All Direct (RU)"},
-    "mode_split_short": {"ru": "RU + VPN (Разделение)", "en": "RU + VPN (Split)"},
-    "mode_all_vpn_short": {"ru": "Всё через VPN", "en": "All via VPN"},
-    "mode_all_direct_short": {"ru": "Всё напрямую (RU)", "en": "All Direct (RU)"},
+    "mode_all_vpn_title": {"ru": "AmneziaVPN + маршруты", "en": "AmneziaVPN + routes"},
+    "mode_all_direct_title": {"ru": "RU + маршруты", "en": "RU + routes"},
+    "mode_split_short": {"ru": "AmneziaVPN + RU", "en": "AmneziaVPN + RU"},
+    "mode_all_vpn_short": {"ru": "AmneziaVPN + маршруты", "en": "AmneziaVPN + routes"},
+    "mode_all_direct_short": {"ru": "RU + маршруты", "en": "RU + routes"},
     # Dashboard
     "dash_title": {"ru": "Главная", "en": "Home"},
     "dash_subtitle": {
@@ -92,7 +92,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "dash_phys_auto": {"ru": "Авто ({name} • {ip})", "en": "Auto ({name} • {ip})"},
     "dash_phys_auto_only": {"ru": "Автоопределение", "en": "Auto-detect"},
     "dash_refresh_adapters": {"ru": "↻ Обновить адаптеры", "en": "↻ Refresh adapters"},
-    "dash_mode_label": {"ru": "Режим работы:", "en": "Routing mode:"},
+    "dash_mode_label": {"ru": "Трафик пойдёт как:", "en": "Traffic goes via:"},
     "dash_mtu_label": {"ru": "MTU (tun.mtu):", "en": "MTU (tun.mtu):"},
     "dash_mtu_apply": {"ru": "Применить", "en": "Apply"},
     "dash_geo_label": {"ru": "Базы правил (GeoIP / GeoSite):", "en": "Rule databases (GeoIP / GeoSite):"},
@@ -103,7 +103,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "dash_core_update": {"ru": "⬇ Обновить ядро", "en": "⬇ Update core"},
     "card_direct_title": {"ru": "RU-трафик (Прямой интернет)", "en": "RU Traffic (Direct)"},
     "card_direct_sub": {"ru": "Физический адаптер (мимо VPN)", "en": "Physical adapter (bypass VPN)"},
-    "card_direct_foot": {"ru": "RU-сайты, банки, Steam, торренты", "en": "RU sites, banks, Steam, torrents"},
+    "card_direct_foot": {"ru": "RU-сайты, банки, Госуслуги", "en": "RU sites, banks, government services"},
     "card_vpn_title": {"ru": "Зарубежный трафик (AmneziaVPN)", "en": "Foreign Traffic (AmneziaVPN)"},
     "card_vpn_sub": {"ru": "Перехват туннеля AmneziaVPN", "en": "Intercepted AmneziaVPN tunnel"},
     "card_vpn_foot": {"ru": "Зарубежный трафик + Google и ИИ", "en": "Foreign traffic + Google & AI"},
@@ -122,8 +122,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "routing_modes_header": {"ru": "Режим работы шлюза", "en": "Gateway Operating Mode"},
     "routing_mode1_title": {"ru": "Режим 1 — Разделение: RU напрямую + зарубежный через VPN", "en": "Mode 1 — Split: RU Direct + Foreign via VPN"},
     "routing_mode1_desc": {
-        "ru": "Российские сайты (.ru, .рф, Госуслуги, банки, Steam, торренты) идут напрямую через физический адаптер. Зарубежный трафик, Google и ИИ идут строго через AmneziaVPN.",
-        "en": "Russian sites (.ru, .рф, banks, Steam, torrents) go directly via your physical adapter. Foreign traffic, Google, and AI go strictly via AmneziaVPN.",
+        "ru": "Российские сайты (.ru, .рф, Госуслуги, банки) идут напрямую через физический адаптер. Зарубежный трафик, Google и ИИ идут строго через AmneziaVPN.",
+        "en": "Russian sites (.ru, .рф, banks) go directly via your physical adapter. Foreign traffic, Google, and AI go strictly via AmneziaVPN.",
     },
     "routing_mode2_title": {"ru": "Режим 2 — Всё через AmneziaVPN", "en": "Mode 2 — All via AmneziaVPN"},
     "routing_mode2_desc": {
@@ -154,18 +154,18 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "diag_filter_err": {"ru": "Только ошибки", "en": "Errors only"},
     "diag_clear_btn": {"ru": "Очистить", "en": "Clear"},
     # About page
-    "about_version": {"ru": "Версия программы 1.01", "en": "Version 1.01"},
+    "about_version": {"ru": "Версия программы 1.02", "en": "Version 1.02"},
     "about_desc": {
         "ru": (
             "CatAWG — программа для раздельной маршрутизации трафика в связке с AmneziaVPN. "
-            "Она позволяет направлять RU-сегмент, Steam и торренты напрямую в сеть, минуя VPN-туннель.\n\n"
+            "Она позволяет направлять RU-сегмент и выбранные маршруты напрямую в сеть, минуя VPN-туннель.\n\n"
             "Протоколы: AWG и VLESS.\n"
             "Ядро: Mihomo.\n"
             "Совместимость: работает исключительно с клиентом AmneziaVPN."
         ),
         "en": (
             "CatAWG is a split-tunneling routing utility built to work with AmneziaVPN. "
-            "It routes the RU segment, Steam, and torrents directly to the network, bypassing the VPN tunnel.\n\n"
+            "It routes the RU segment and custom routes directly to the network, bypassing the VPN tunnel.\n\n"
             "Protocols: AWG and VLESS.\n"
             "Core: Mihomo.\n"
             "Compatibility: works exclusively with the AmneziaVPN client."

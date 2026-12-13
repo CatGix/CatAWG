@@ -164,6 +164,23 @@ def _derive_tun_dns_ip(fake_ip_range: str) -> str:
     return "198.19.0.2"
 
 
+def _append_custom_rules(rules: list[str], app_config: AppConfig, direct_target: str) -> None:
+    """Append enabled user custom rules (process rules first, then domain/CIDR rules)."""
+    effective = app_config.effective_rules
+    for rule in effective:
+        if rule.enabled and rule.rule_type == RuleType.PROCESS_NAME:
+            target_name = _map_target(rule.target, direct_target)
+            rules.append(f"PROCESS-NAME,{rule.value},{target_name}")
+
+    for rule in effective:
+        if rule.enabled and rule.rule_type != RuleType.PROCESS_NAME:
+            target_name = _map_target(rule.target, direct_target)
+            if rule.rule_type == RuleType.IP_CIDR:
+                rules.append(f"IP-CIDR,{rule.value},{target_name},no-resolve")
+            else:
+                rules.append(f"{rule.rule_type.value},{rule.value},{target_name}")
+
+
 def generate_mihomo_config(
     app_config: AppConfig,
     physical_interface: str,
@@ -282,9 +299,18 @@ def generate_mihomo_config(
     )
     direct_doh_ns = [f"{url}#{direct_target}" for url in GOOGLE_CLOUDFLARE_DOH]
 
+    vpn_domain_rules = [
+        r for r in app_config.effective_rules
+        if r.enabled
+        and r.target in (StreamType.TUNNEL_1, StreamType.TUNNEL_2)
+        and r.rule_type in (RuleType.DOMAIN, RuleType.DOMAIN_SUFFIX)
+    ]
+    use_amnezia_dns_policy = (not all_dns_via_amnezia) and t1_ready and bool(vpn_domain_rules)
+
     amnezia_internal_dns: list[str] = []
     amnezia_upstream_dns_ips: list[str] = []
-    if all_dns_via_amnezia:
+    primary_vpn_dns: list[str] = []
+    if all_dns_via_amnezia or use_amnezia_dns_policy:
         valid_ext_dns = [
             str(srv).strip()
             for srv in (external_vpn_dns or [])
@@ -295,7 +321,7 @@ def generate_mihomo_config(
         amnezia_internal_dns = [ip for ip in valid_ext_dns if _is_internal_tunnel_dns(ip)]
 
         # 100% STRICT AMNEZIAVPN DNS (both AmneziaWG and VLESS):
-        # Send ALL DNS queries ONLY on port 53 (UDP + TCP) strictly through TUNNEL-1 (AmneziaVPN)
+        # Send DNS queries ONLY on port 53 (UDP + TCP) strictly through TUNNEL-1 (AmneziaVPN)
         # to AmneziaVPN's own configured DNS IP so Amnezia's internal DNS / Xray port-53 DNS handler
         # resolves every query — NEVER bypass Amnezia DNS with external Cloudflare/Google DoH:443!
         if amnezia_internal_dns:
@@ -305,10 +331,11 @@ def generate_mihomo_config(
         else:
             amnezia_upstream_dns_ips = ["1.1.1.1"]
 
-        primary_vpn_dns = []
         for ip in amnezia_upstream_dns_ips:
             primary_vpn_dns.append(f"udp://{ip}:53#{StreamType.TUNNEL_1.value}")
             primary_vpn_dns.append(f"tcp://{ip}:53#{StreamType.TUNNEL_1.value}")
+
+    if all_dns_via_amnezia:
         bootstrap_dns = list(amnezia_upstream_dns_ips)
 
         dns_section: dict[str, Any] = {
@@ -342,13 +369,22 @@ def generate_mihomo_config(
             "default-nameserver": list(GOOGLE_CLOUDFLARE_PLAIN),
             "nameserver": fallback_ns,
         }
+        if use_amnezia_dns_policy:
+            ns_policy: dict[str, list[str]] = {}
+            for r in vpn_domain_rules:
+                key = f"+.{r.value}" if r.rule_type == RuleType.DOMAIN_SUFFIX else r.value
+                ns_policy[key] = list(primary_vpn_dns)
+            dns_section["nameserver-policy"] = ns_policy
+            for ip in amnezia_upstream_dns_ips:
+                if ip not in dns_section["default-nameserver"]:
+                    dns_section["default-nameserver"].append(ip)
 
     # Build rules strictly according to the selected RoutingMode
     rules: list[str] = []
 
     # Layer 0: Unconditional Anti-Loop (VPN server IPs/domains + VPN client .exe + LAN)
     rules.extend(antiloop_rules)
-    if all_dns_via_amnezia:
+    if all_dns_via_amnezia or use_amnezia_dns_policy:
         for ip in amnezia_upstream_dns_ips:
             rules.append(f"IP-CIDR,{ip}/32,{StreamType.TUNNEL_1.value},no-resolve")
         rules.append(f"IP-CIDR,100.64.0.0/10,{StreamType.TUNNEL_1.value},no-resolve")
@@ -364,10 +400,12 @@ def generate_mihomo_config(
         rules.extend(build_doh_block_rules())
 
     if mode == RoutingMode.ALL_DIRECT:
-        # Mode 3: All traffic strictly through physical NIC (RU / Direct)
+        # Mode 3: User custom exceptions first, then all remaining traffic strictly through physical NIC (RU / Direct)
+        _append_custom_rules(rules, app_config, direct_target)
         rules.append(f"MATCH,{direct_target}")
     elif mode == RoutingMode.ALL_VPN:
-        # Mode 2: All traffic through intercepted AmneziaVPN — optional AI/Google KILL-SWITCH if VPN is down
+        # Mode 2: User custom exceptions first, then all traffic through intercepted AmneziaVPN
+        _append_custom_rules(rules, app_config, direct_target)
         if t1_ready:
             rules.append(f"MATCH,{StreamType.TUNNEL_1.value}")
         else:
@@ -385,18 +423,7 @@ def generate_mihomo_config(
             rules.extend(build_ai_vpn_rules(vpn_target=ai_target, has_geodata=has_geodata))
 
         # 2. User custom overrides
-        for rule in app_config.rules:
-            if rule.enabled and rule.rule_type == RuleType.PROCESS_NAME:
-                target_name = _map_target(rule.target, direct_target)
-                rules.append(f"PROCESS-NAME,{rule.value},{target_name}")
-
-        for rule in app_config.rules:
-            if rule.enabled and rule.rule_type != RuleType.PROCESS_NAME:
-                target_name = _map_target(rule.target, direct_target)
-                if rule.rule_type == RuleType.IP_CIDR:
-                    rules.append(f"IP-CIDR,{rule.value},{target_name},no-resolve")
-                else:
-                    rules.append(f"{rule.rule_type.value},{rule.value},{target_name}")
+        _append_custom_rules(rules, app_config, direct_target)
 
         # 3. Router-level LAN Steam & BitTorrent rules (each independently toggleable: Direct vs VPN)
         vpn_or_direct = StreamType.TUNNEL_1.value if t1_ready else direct_target
@@ -419,7 +446,7 @@ def generate_mihomo_config(
     # CRITICAL Anti-Poisoning dns-hijack:
     # Always use explicit targeted dns-hijack excluding Amnezia's active upstream DNS IP(s)
     # so Mihomo's own port-53 queries into AmneziaVPN (WG or VLESS) can NEVER be re-hijacked!
-    if all_dns_via_amnezia:
+    if all_dns_via_amnezia or use_amnezia_dns_policy:
         excluded_dns = set(amnezia_upstream_dns_ips)
         hijack_ips: list[str] = [
             tun_virtual_dns_ip,  # CatAWG virtual DNS & SMHNR shield DNS on physical NIC

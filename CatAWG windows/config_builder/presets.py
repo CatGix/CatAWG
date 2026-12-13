@@ -1,4 +1,4 @@
-"""Built-in routing presets: RFC1918 local networks, RU direct, router-level LAN Steam bypass, and Torrent bypass."""
+"""Built-in routing presets: RFC1918 local networks and RU direct rules."""
 
 from __future__ import annotations
 
@@ -47,98 +47,6 @@ RU_DIRECT_DOMAIN_SUFFIXES: list[str] = [
     "kinopoisk.ru",
     "2gis.ru",
 ]
-
-# =========================================================================
-# Router-level LAN Steam / Valve bypass (catches Steam on THIS PC and ANY PC in the LAN!)
-# =========================================================================
-STEAM_DIRECT_DOMAIN_SUFFIXES: list[str] = [
-    "steampowered.com",
-    "steamcommunity.com",
-    "steamstatic.com",
-    "steamcontent.com",
-    "steamgames.com",
-    "steam-chat.com",
-    "steamserver.net",
-    "steamusercontent.com",
-    "steam-usercontent.com",
-    "steamvideo.com",
-    "steam-api.com",
-    "steamcdn-a.akamaihd.net",
-    "steampipe.akamaized.net",
-    "steampipe-kr.akamaized.net",
-    "steampipe-partner.akamaized.net",
-    "valvesoftware.com",
-    "valve.net",
-    "s.team",
-    "steamdb.info",
-    "dota2.com",
-    "counter-strike.net",
-    "underlords.com",
-    "playartifact.com",
-    "csgo.wmsj.cn",
-    "wmsjsteam.com",
-]
-
-# Official Valve Corporation (AS32590) IPv4 CIDR blocks — intercepts raw-IP Steam CM, SDR relays & game traffic
-# from ANY device in the local network even when Steam runs on another PC!
-STEAM_VALVE_CIDRS: list[str] = [
-    "45.121.184.0/22",
-    "103.10.124.0/23",
-    "103.28.54.0/23",
-    "146.66.152.0/21",
-    "155.133.224.0/19",
-    "162.254.192.0/21",
-    "185.25.180.0/22",
-    "190.217.32.0/22",
-    "192.69.96.0/22",
-    "205.196.6.0/24",
-    "208.64.200.0/22",
-    "208.78.164.0/22",
-]
-
-# Steam client / Steam Datagram Relay / P2P / CM network ports (router-level L4 interception across LAN)
-STEAM_DIRECT_PORTS: list[str] = [
-    "27000-27100",
-    "4380",
-]
-
-STEAM_DIRECT_PROCESSES: list[str] = [
-    "steam.exe",
-    "steamwebhelper.exe",
-    "steamservice.exe",
-]
-
-# =========================================================================
-# BitTorrent / P2P bypass (toggleable independently from Steam)
-# =========================================================================
-TORRENT_DIRECT_PROCESSES: list[str] = [
-    "qbittorrent.exe",
-    "uTorrent.exe",
-    "BitTorrent.exe",
-    "transmission-qt.exe",
-    "Deluge.exe",
-    "Zona.exe",
-    "MediaGet.exe",
-    "tixati.exe",
-    "BiglyBT.exe",
-]
-
-TORRENT_DIRECT_PORTS: list[str] = [
-    "6881-6889",
-    "6969",
-    "51413",
-]
-
-TORRENT_TRACKER_DOMAINS: list[str] = [
-    "router.bittorrent.com",
-    "dht.transmissionbt.com",
-    "router.utorrent.com",
-    "tracker.opentrackr.org",
-    "open.stealth.si",
-]
-
-# Backwards-compatible combined alias
-RU_DIRECT_PROCESSES: list[str] = STEAM_DIRECT_PROCESSES + TORRENT_DIRECT_PROCESSES
 
 # Fake-IP filter entries: domains that require real IP resolution for OS & LAN stability
 FAKE_IP_FILTER: list[str] = [
@@ -309,37 +217,6 @@ EXTERNAL_VPN_CLIENT_PROCESSES: list[str] = [
 EXTERNAL_VPN_PATH_REGEXES: list[str] = [
     r"(?i).*amneziavpn.*",
 ]
-
-
-def build_steam_rules(target: str = "DIRECT-PHYSICAL", has_geodata: bool = True) -> list[str]:
-    """Generate router-level LAN + local Steam rules (domains, Valve AS32590 CIDRs, L4 ports, GEOSITE, processes).
-
-    Works identically for Steam running on THIS PC or on ANY OTHER PC in the local network!
-    """
-    rules: list[str] = []
-    for proc in STEAM_DIRECT_PROCESSES:
-        rules.append(f"PROCESS-NAME,{proc},{target}")
-    for suffix in STEAM_DIRECT_DOMAIN_SUFFIXES:
-        rules.append(f"DOMAIN-SUFFIX,{suffix},{target}")
-    if has_geodata:
-        rules.append(f"GEOSITE,steam,{target}")
-    for cidr in STEAM_VALVE_CIDRS:
-        rules.append(f"IP-CIDR,{cidr},{target},no-resolve")
-    for port_spec in STEAM_DIRECT_PORTS:
-        rules.append(f"DST-PORT,{port_spec},{target}")
-    return rules
-
-
-def build_torrent_rules(target: str = "DIRECT-PHYSICAL") -> list[str]:
-    """Generate BitTorrent / P2P rules (local torrent clients + router-level BitTorrent DHT/tracker domains & ports)."""
-    rules: list[str] = []
-    for proc in TORRENT_DIRECT_PROCESSES:
-        rules.append(f"PROCESS-NAME,{proc},{target}")
-    for dom in TORRENT_TRACKER_DOMAINS:
-        rules.append(f"DOMAIN-SUFFIX,{dom},{target}")
-    for port_spec in TORRENT_DIRECT_PORTS:
-        rules.append(f"DST-PORT,{port_spec},{target}")
-    return rules
 
 
 def build_ru_preset_rules(has_geodata: bool = True, direct_target: str = "DIRECT-PHYSICAL") -> list[str]:

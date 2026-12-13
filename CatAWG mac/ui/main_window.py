@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QPointF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -200,6 +201,7 @@ class MainWindow(QMainWindow):
         self._env_worker: Optional[EnvRefreshWorker] = None
         self._geo_worker: Optional[GeodataUpdateWorker] = None
         self._core_check_worker: Optional[CoreCheckWorker] = None
+        self._core_check_is_auto: bool = False
         self._core_dl_worker: Optional[CoreDownloadWorker] = None
         self._core_install_worker: Optional[CoreInstallWorker] = None
         self._pending_core_swap: Optional[tuple[str, Path, bool]] = None
@@ -213,6 +215,12 @@ class MainWindow(QMainWindow):
         self._apply_theme(self._config.theme)
         self._refresh_environment_async(force_refresh=True)
         self._start_external_vpn_watcher()
+
+        self._core_auto_check_timer = QTimer(self)
+        self._core_auto_check_timer.setInterval(24 * 60 * 60 * 1000)
+        self._core_auto_check_timer.timeout.connect(lambda: self._maybe_auto_check_core(force=True))
+        self._core_auto_check_timer.start()
+        QTimer.singleShot(4500, self._maybe_auto_check_core)
 
     def _threadsafe_engine_log(self, level: str, message: str) -> None:
         self.engine_log_signal.emit(level, message)
@@ -647,18 +655,60 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "Ошибка обновления GeoIP / GeoSite", message)
 
+    def _maybe_auto_check_core(self, force: bool = False) -> None:
+        if not force and (time.time() - self._config.last_core_check_ts < 24 * 3600):
+            return
+        if self._core_check_worker is not None and self._core_check_worker.isRunning():
+            return
+        local_ver = str(self._cached_env.get("core_version") or "")
+        if not local_ver or local_ver == "unknown":
+            local_ver, _ = self._engine.get_local_mihomo_version()
+        if not local_ver or local_ver == "unknown":
+            return
+        self._core_check_is_auto = True
+        self._core_check_worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
+        self._core_check_worker.finished_check.connect(self._on_core_check_finished)
+        self._core_check_worker.start()
+
     def _on_check_core_requested(self) -> None:
         if self._core_check_worker is not None and self._core_check_worker.isRunning():
             return
+        self._core_check_is_auto = False
         local_ver = str(self._cached_env.get("core_version") or "unknown")
         self._dashboard_page.set_core_status("Проверка последнего релиза Mihomo на GitHub...", busy=True)
         self._core_check_worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
         self._core_check_worker.finished_check.connect(self._on_core_check_finished)
         self._core_check_worker.start()
 
-    def _on_core_check_finished(self, ok: bool, _local_ver: str, _latest_ver: str, message: str) -> None:
+    def _on_core_check_finished(self, ok: bool, local_ver: str, latest_ver: str, message: str) -> None:
+        is_auto = self._core_check_is_auto
+        self._core_check_is_auto = False
+        if ok:
+            self._config.last_core_check_ts = time.time()
+            self._store.save(self._config)
+        elif is_auto:
+            return
+
         self._dashboard_page.set_core_status(message, busy=False)
         self._diagnostics_page.append_log("INFO" if ok else "WARNING", message)
+
+        if ok and latest_ver and latest_ver.lstrip("v") != local_ver.lstrip("v"):
+            en = get_language() == "en"
+            title = "Mihomo Core Update" if en else "Обновление ядра Mihomo"
+            text = (
+                f"A new Mihomo core version is available: {local_ver} → {latest_ver}.\n\nUpdate now?"
+                if en
+                else f"Доступна новая версия ядра Mihomo: {local_ver} → {latest_ver}.\n\nОбновить ядро сейчас?"
+            )
+            reply = QMessageBox.question(
+                self,
+                title,
+                text,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._on_update_core_requested()
 
     def _on_update_core_requested(self) -> None:
         if self._core_dl_worker is not None and self._core_dl_worker.isRunning():

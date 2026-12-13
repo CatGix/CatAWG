@@ -52,6 +52,20 @@ class StreamTrafficSnapshot:
             StreamType.TUNNEL_2: 0,
         }
     )
+    rx_delta_bytes: dict[StreamType, int] = field(
+        default_factory=lambda: {
+            StreamType.DIRECT: 0,
+            StreamType.TUNNEL_1: 0,
+            StreamType.TUNNEL_2: 0,
+        }
+    )
+    tx_delta_bytes: dict[StreamType, int] = field(
+        default_factory=lambda: {
+            StreamType.DIRECT: 0,
+            StreamType.TUNNEL_1: 0,
+            StreamType.TUNNEL_2: 0,
+        }
+    )
     total_download_bytes: int = 0
     total_upload_bytes: int = 0
 
@@ -156,6 +170,8 @@ class ConnectionsTelemetryWorker(QThread):
 
                         delta_dl = max(0, dl - prev_dl)
                         delta_ul = max(0, ul - prev_ul)
+                        snap.rx_delta_bytes[stream] += delta_dl
+                        snap.tx_delta_bytes[stream] += delta_ul
                         snap.rx_bps[stream] += delta_dl / dt
                         snap.tx_bps[stream] += delta_ul / dt
                         prev_conn_bytes[cid] = (dl, ul)

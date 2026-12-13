@@ -469,6 +469,109 @@ class TestCatAWGThreeModes(unittest.TestCase):
         self.assertEqual(test_route("203.0.113.10:27015", cfg_vpn, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.TUNNEL_1)
         self.assertEqual(test_route("qbittorrent.exe", cfg_vpn, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.TUNNEL_1)
 
+    def test_routing_rule_str_enum_coercion_and_core_check_ts(self) -> None:
+        """RoutingRule coerces raw str from QVariant into Enum so generator never hits `'str' has no attribute 'value'`."""
+        rule = RoutingRule(rule_type="DOMAIN-SUFFIX", value="ggsel.net", target="DIRECT")  # type: ignore[arg-type]
+        self.assertIsInstance(rule.rule_type, RuleType)
+        self.assertIsInstance(rule.target, StreamType)
+        cfg = AppConfig(
+            routing_mode=RoutingMode.SPLIT_RU_VPN,
+            rules=[rule],
+            last_core_check_ts=1734000000.5,
+        )
+        res = generate_mihomo_config(
+            app_config=cfg,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+            external_vpn_interface="AmneziaVPN",
+            external_vpn_dns=["100.64.0.1"],
+        )
+        parsed = yaml.safe_load(res.yaml_text)
+        self.assertIn(f"DOMAIN-SUFFIX,ggsel.net,{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
+        restored = AppConfig.from_dict(cfg.to_dict())
+        self.assertAlmostEqual(restored.last_core_check_ts, 1734000000.5)
+
+    def test_mode_3_all_direct_with_vpn_exception(self) -> None:
+        """Mode 3 (ALL_DIRECT) must still apply user custom VPN exceptions before MATCH,DIRECT-PHYSICAL."""
+        cfg = AppConfig(
+            routing_mode=RoutingMode.ALL_DIRECT,
+            intercept_external_vpn=True,
+            rules=[RoutingRule(rule_type=RuleType.DOMAIN_SUFFIX, value="chatgpt.com", target=StreamType.TUNNEL_1)],
+        )
+        res = generate_mihomo_config(
+            app_config=cfg,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+            external_vpn_interface="AmneziaVPN",
+            external_vpn_dns=["100.64.0.1"],
+        )
+        parsed = yaml.safe_load(res.yaml_text)
+        ns_policy = parsed["dns"]["nameserver-policy"]
+        self.assertIn("+.chatgpt.com", ns_policy)
+        self.assertIn("udp://100.64.0.1:53#TUNNEL-1", ns_policy["+.chatgpt.com"])
+        rules = parsed["rules"]
+        self.assertIn("IP-CIDR,100.64.0.1/32,TUNNEL-1,no-resolve", rules)
+        idx_exc = rules.index("DOMAIN-SUFFIX,chatgpt.com,TUNNEL-1")
+        idx_match = rules.index(f"MATCH,{DIRECT_PHYSICAL_PROXY_NAME}")
+        self.assertLess(idx_exc, idx_match)
+        self.assertEqual(
+            test_route("chatgpt.com", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream,
+            StreamType.TUNNEL_1,
+        )
+        self.assertEqual(
+            test_route("vk.com", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream,
+            StreamType.DIRECT,
+        )
+
+    def test_routing_lists_bulk_parsing_counts_and_mode3_dns(self) -> None:
+        """RoutingList parses bulk domains + IPs, counts them, caps at 10, and routes DNS via AmneziaVPN."""
+        from config_builder.models import MAX_ROUTING_LISTS, RoutingList, parse_routing_list_entries
+
+        entries, d_cnt, ip_cnt, invalid = parse_routing_list_entries(
+            [
+                "youtube.com",
+                "https://googlevideo.com/videoplayback",
+                "# comment",
+                "142.250.0.0/15",
+                "8.8.4.4",
+                "invalid entry with spaces",
+            ]
+        )
+        self.assertEqual(d_cnt, 2)
+        self.assertEqual(ip_cnt, 2)
+        self.assertEqual(invalid, ["invalid entry with spaces"])
+        self.assertEqual(entries, ["youtube.com", "googlevideo.com", "142.250.0.0/15", "8.8.4.4/32"])
+
+        rlist = RoutingList(name="YouTube", entries=entries, target=StreamType.TUNNEL_1)
+        cfg = AppConfig(
+            routing_mode=RoutingMode.ALL_DIRECT,
+            intercept_external_vpn=True,
+            routing_lists=[rlist],
+        )
+        res = generate_mihomo_config(
+            app_config=cfg,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+            external_vpn_interface="AmneziaVPN",
+            external_vpn_dns=["100.64.0.1"],
+        )
+        parsed = yaml.safe_load(res.yaml_text)
+        self.assertIn("+.youtube.com", parsed["dns"]["nameserver-policy"])
+        self.assertIn("DOMAIN-SUFFIX,youtube.com,TUNNEL-1", parsed["rules"])
+        self.assertIn("IP-CIDR,142.250.0.0/15,TUNNEL-1,no-resolve", parsed["rules"])
+        self.assertEqual(
+            test_route("m.youtube.com", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream,
+            StreamType.TUNNEL_1,
+        )
+
+        # Cap at MAX_ROUTING_LISTS (10) on load
+        many = [RoutingList(name=f"L{i}", entries=["example.com"]).to_dict() for i in range(15)]
+        loaded = AppConfig.from_dict({"routing_lists": many})
+        self.assertEqual(len(loaded.routing_lists), MAX_ROUTING_LISTS)
+
 
 if __name__ == "__main__":
     unittest.main()

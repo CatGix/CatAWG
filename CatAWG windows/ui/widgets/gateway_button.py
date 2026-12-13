@@ -254,9 +254,14 @@ class CatGatewayCircleButton(QWidget):
                 bg_grad.setColorAt(0.7, QColor("#0E1015"))
                 bg_grad.setColorAt(1.0, QColor("#08090C"))
         else:
-            bg_grad.setColorAt(0.0, QColor("#202430"))
-            bg_grad.setColorAt(0.75, QColor("#13161E"))
-            bg_grad.setColorAt(1.0, QColor("#0C0E14"))
+            if is_running:
+                bg_grad.setColorAt(0.0, QColor("#FFFFFF"))
+                bg_grad.setColorAt(0.60, QColor("#F5FAF6"))
+                bg_grad.setColorAt(1.0, QColor("#E4F2E8"))
+            else:
+                bg_grad.setColorAt(0.0, QColor("#FFFFFF"))
+                bg_grad.setColorAt(0.60, QColor("#FBF5EE"))
+                bg_grad.setColorAt(1.0, QColor("#F1E3D3"))
 
         painter.fillPath(circle_path, bg_grad)
 
@@ -520,11 +525,18 @@ class CatGatewayCircleButton(QWidget):
         painter.drawEllipse(hub_pt, 3.2, 2.5)
 
         # Crisp micro stream labels ("RU" on left, "VPN" on right)
-        lbl_font = QFont("SF Pro Text", 8, QFont.Weight.Bold)
+        is_dark = self._palette.name == "dark"
+        lbl_font = QFont("Segoe UI Variable Text", 8, QFont.Weight.Bold)
         painter.setFont(lbl_font)
-        painter.setPen(QColor(110, 231, 183, 225 if ru_active else 115))
+        if is_dark:
+            painter.setPen(QColor(110, 231, 183, 225 if ru_active else 115))
+        else:
+            painter.setPen(QColor(5, 150, 105, 235 if ru_active else 175))
         painter.drawText(QRectF(cx - 75, cy + 16, 30, 14), Qt.AlignmentFlag.AlignCenter, "RU")
-        painter.setPen(QColor(253, 186, 116, 230 if vpn_active else 115))
+        if is_dark:
+            painter.setPen(QColor(253, 186, 116, 230 if vpn_active else 115))
+        else:
+            painter.setPen(QColor(234, 88, 12, 235 if vpn_active else 175))
         painter.drawText(QRectF(cx + 45, cy + 16, 32, 14), Qt.AlignmentFlag.AlignCenter, "VPN")
 
     def _compute_packet_state(

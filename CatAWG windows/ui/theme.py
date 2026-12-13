@@ -296,13 +296,15 @@ def build_stylesheet(p: ThemePalette) -> str:
     QMainWindow, QDialog {{
         background-color: {p.bg_window};
         color: {p.text_primary};
-        font-family: "SF Pro Text", "Helvetica Neue", "Segoe UI", sans-serif;
+        font-family: "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", sans-serif;
         font-size: 14px;
+        font-weight: 500;
     }}
     QWidget {{
         color: {p.text_primary};
-        font-family: "SF Pro Text", "Helvetica Neue", "Segoe UI", sans-serif;
+        font-family: "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", sans-serif;
         font-size: 14px;
+        font-weight: 500;
     }}
     QWidget#PageCanvas, QWidget#DashboardScrollBody {{
         background: transparent;
@@ -383,7 +385,7 @@ def build_stylesheet(p: ThemePalette) -> str:
         padding: 7px 14px;
         color: {p.text_primary};
         font-size: 14px;
-        font-weight: 500;
+        font-weight: 600;
     }}
     QPushButton:hover {{
         border-color: {p.accent};
@@ -394,14 +396,14 @@ def build_stylesheet(p: ThemePalette) -> str:
         border-color: {p.border};
     }}
     QPushButton#PrimaryButton {{
-        background-color: {p.accent};
-        color: {p.accent_text};
+        background-color: {"#D97706" if is_dark else "#EA580C"};
+        color: #FFFFFF;
         border: 1px solid {p.accent};
         font-size: 14px;
         font-weight: 700;
     }}
     QPushButton#PrimaryButton:hover {{
-        background-color: {p.accent_hover};
+        background-color: {"#EA580C" if is_dark else "#C2410C"};
         border-color: {p.accent_hover};
     }}
     QPushButton#DangerButton {{
@@ -488,7 +490,7 @@ def build_stylesheet(p: ThemePalette) -> str:
         border-color: {p.accent};
         {check_img_css}
     }}
-    QScrollArea {{
+    QScrollArea, QWidget#qt_scrollarea_viewport {{
         border: none;
         background-color: transparent;
     }}

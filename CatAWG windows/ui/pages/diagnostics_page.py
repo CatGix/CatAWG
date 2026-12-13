@@ -106,7 +106,7 @@ class DiagnosticsPage(QWidget):
         query_row.setSpacing(10)
         self._query_input = QLineEdit()
         self._query_input.setPlaceholderText(
-            "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, steam.exe)"
+            "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
         )
         self._query_input.returnPressed.connect(self._run_route_test)
         query_row.addWidget(self._query_input, 1)
@@ -173,9 +173,11 @@ class DiagnosticsPage(QWidget):
         self._autoscroll_chk.setChecked(True)
         log_toolbar.addWidget(self._autoscroll_chk)
 
-        self._logs_paused = False
-        self._pause_btn = QPushButton("⏸ Пауза")
+        self._logs_paused = True
+        self._pause_btn = QPushButton("▶")
         self._pause_btn.setCheckable(True)
+        self._pause_btn.setChecked(True)
+        self._pause_btn.setFixedSize(36, 30)
         self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pause_btn.toggled.connect(self._on_pause_toggled)
         log_toolbar.addWidget(self._pause_btn)
@@ -225,9 +227,9 @@ class DiagnosticsPage(QWidget):
             "Route Check (where traffic will go)" if en else "Проверка маршрута (куда пойдёт трафик)"
         )
         self._query_input.setPlaceholderText(
-            "Enter domain, IP or app (e.g. sberbank.ru, chatgpt.com, youtube.com, steam.exe)"
+            "Enter domain, IP or app (e.g. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
             if en
-            else "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, steam.exe)"
+            else "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
         )
         self._test_btn.setText("🔎 Check Route" if en else "🔎 Проверить маршрут")
         self._log_title.setText("Live Mihomo Core Log" if en else "Живой лог ядра Mihomo")
@@ -363,14 +365,19 @@ class DiagnosticsPage(QWidget):
         en = get_language() == "en"
         p = self._palette
         if self._logs_paused:
-            self._pause_btn.setText("▶ Resume" if en else "▶ Продолжить")
+            self._pause_btn.setText("▶")
+            self._pause_btn.setToolTip("Start log recording" if en else "Включить запись логов")
             self._pause_btn.setStyleSheet(
                 f"background-color: {p.warning_bg}; color: {p.warning}; "
-                f"border: 1px solid {p.warning}; border-radius: 7px; padding: 0 10px; font-weight: 700;"
+                f"border: 1.5px solid {p.warning}; border-radius: 7px; padding: 0px; font-size: 14px; font-weight: 700;"
             )
         else:
-            self._pause_btn.setText("⏸ Pause" if en else "⏸ Пауза")
-            self._pause_btn.setStyleSheet("")
+            self._pause_btn.setText("⏸")
+            self._pause_btn.setToolTip("Stop log recording" if en else "Остановить запись логов")
+            self._pause_btn.setStyleSheet(
+                f"background-color: {p.bg_card_alt}; color: {p.text_primary}; "
+                f"border: 1px solid {p.border_strong}; border-radius: 7px; padding: 0px; font-size: 14px; font-weight: 700;"
+            )
 
     def append_log(self, level: str, message: str) -> None:
         if self._logs_paused:

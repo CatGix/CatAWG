@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QEvent, Qt, Signal
-from PySide6.QtGui import QIntValidator
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QIntValidator, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -38,7 +39,46 @@ from ui.theme import ThemePalette
 from ui.widgets.flow_layout import FlowLayout
 from ui.widgets.gateway_button import GatewayHeroWidget
 from ui.widgets.stream_card import StreamCard
-from utils.formatting import format_bytes
+from utils.formatting import format_bytes, format_traffic_mb_gb_tb
+
+
+def _make_reset_icon(color_hex: str, size: int = 18) -> QIcon:
+    """Draw a crisp vector circular reset arrow icon at 2x DPI."""
+    scale = 2
+    px = QPixmap(size * scale, size * scale)
+    px.fill(Qt.GlobalColor.transparent)
+    p = QPainter(px)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(scale, scale)
+
+    pen = QPen(
+        QColor(color_hex),
+        2.1,
+        Qt.PenStyle.SolidLine,
+        Qt.PenCapStyle.RoundCap,
+        Qt.PenJoinStyle.RoundJoin,
+    )
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    m = 3.0
+    rect = QRectF(m, m, size - 2 * m, size - 2 * m)
+    # 280-degree arc starting near top-right (35 deg) going counter-clockwise
+    p.drawArc(rect, 40 * 16, 285 * 16)
+
+    # Arrowhead at top-right of the arc
+    tip = QPointF(size - m - 0.6, m + 4.3)
+    p.setBrush(QColor(color_hex))
+    p.setPen(Qt.PenStyle.NoPen)
+    arrow = QPolygonF([
+        QPointF(tip.x() + 0.8, tip.y() + 0.8),
+        QPointF(tip.x() - 4.8, tip.y() - 0.3),
+        QPointF(tip.x() - 0.6, tip.y() - 4.7),
+    ])
+    p.drawPolygon(arrow)
+    p.end()
+    px.setDevicePixelRatio(scale)
+    return QIcon(px)
 
 
 def _detach_layout_items(layout: QLayout) -> None:
@@ -151,6 +191,8 @@ class DashboardPage(QWidget):
     geodata_urls_changed = Signal(str, str)
     check_core_requested = Signal()
     update_core_requested = Signal()
+    stats_period_changed = Signal(str)
+    stats_reset_requested = Signal(str)
 
     def __init__(self, palette: ThemePalette, parent=None) -> None:
         super().__init__(parent)
@@ -164,6 +206,9 @@ class DashboardPage(QWidget):
         self._geosite_url = DEFAULT_GEOSITE_URL
         self._core_version = "—"
         self._core_path = ""
+        self._core_available_ver = ""
+        self._stats_period = "1m"
+        self._last_stats_bytes: tuple[int, int, int, int] = (0, 0, 0, 0)
 
         # Responsive layout breakpoint state flags
         self._compact_margins: Optional[bool] = None
@@ -239,14 +284,14 @@ class DashboardPage(QWidget):
         self._mode_grid.setHorizontalSpacing(10)
         self._mode_grid.setVerticalSpacing(8)
 
-        self._mode_lbl = QLabel("Режим:")
+        self._mode_lbl = QLabel("Трафик пойдёт как:")
         self._mode_lbl.setStyleSheet("font-weight: 700;")
 
         self._mode_buttons: dict[RoutingMode, QPushButton] = {}
         for mode, label in (
-            (RoutingMode.SPLIT_RU_VPN, "1. Разделение RU + VPN"),
-            (RoutingMode.ALL_VPN, "2. Всё через AmneziaVPN"),
-            (RoutingMode.ALL_DIRECT, "3. Всё через RU (напрямую)"),
+            (RoutingMode.SPLIT_RU_VPN, "1. AmneziaVPN + RU"),
+            (RoutingMode.ALL_VPN, "2. AmneziaVPN + маршруты"),
+            (RoutingMode.ALL_DIRECT, "3. RU + маршруты"),
         ):
             btn = QPushButton(label)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -264,15 +309,104 @@ class DashboardPage(QWidget):
         self._cards_grid.setVerticalSpacing(12)
         self._cards: dict[StreamType, StreamCard] = {}
 
+        self._use_bits_speed = False
         direct_card = StreamCard(StreamType.DIRECT, palette)
         direct_card.ping_requested.connect(self.ping_requested.emit)
+        direct_card.speed_unit_clicked.connect(self._toggle_speed_units)
         self._cards[StreamType.DIRECT] = direct_card
 
         vpn_card = StreamCard(StreamType.TUNNEL_1, palette)
         vpn_card.ping_requested.connect(self.ping_requested.emit)
+        vpn_card.speed_unit_clicked.connect(self._toggle_speed_units)
         self._cards[StreamType.TUNNEL_1] = vpn_card
 
         self._root.addLayout(self._cards_grid)
+
+        # Traffic Statistics Card (1h / 1d / 1m per interface: RU and AmneziaVPN)
+        self._stats_card = QFrame()
+        self._stats_card.setObjectName("Card")
+        self._stats_card.setMinimumWidth(0)
+        stats_vbox = QVBoxLayout(self._stats_card)
+        stats_vbox.setContentsMargins(16, 13, 16, 13)
+        stats_vbox.setSpacing(10)
+
+        stats_hdr = FlowLayout(margin=0, h_spacing=8, v_spacing=6)
+        self._stats_title = QLabel("Статистика трафика")
+        self._stats_title.setStyleSheet("font-size: 15px; font-weight: 700;")
+        stats_hdr.addWidget(self._stats_title)
+
+        self._stats_period_btns: dict[str, QPushButton] = {}
+        for pkey, plabel in (("1h", "За час"), ("1d", "За день"), ("1m", "За месяц")):
+            pbtn = QPushButton(plabel)
+            pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            pbtn.setFixedHeight(28)
+            pbtn.clicked.connect(lambda _c=False, pk=pkey: self._on_stats_period_clicked(pk))
+            self._stats_period_btns[pkey] = pbtn
+            stats_hdr.addWidget(pbtn)
+
+        self._stats_reset_all_btn = QPushButton("")
+        self._stats_reset_all_btn.setFixedSize(32, 32)
+        self._stats_reset_all_btn.setIconSize(QSize(18, 18))
+        self._stats_reset_all_btn.setIcon(_make_reset_icon(palette.text_primary))
+        self._stats_reset_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stats_reset_all_btn.setToolTip("Сбросить статистику за выбранный период")
+        self._stats_reset_all_btn.clicked.connect(lambda: self.stats_reset_requested.emit(self._stats_period))
+        stats_hdr.addWidget(self._stats_reset_all_btn)
+        stats_vbox.addLayout(stats_hdr)
+
+        self._stats_grid = QGridLayout()
+        self._stats_grid.setHorizontalSpacing(12)
+        self._stats_grid.setVerticalSpacing(10)
+
+        def _make_stat_subcard(title_text: str) -> tuple[QFrame, QLabel, QLabel, QProgressBar, QLabel]:
+            box = QFrame()
+            box.setObjectName("CardAlt")
+            box.setMinimumWidth(0)
+            vbox = QVBoxLayout(box)
+            vbox.setContentsMargins(12, 10, 12, 10)
+            vbox.setSpacing(6)
+
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            name_lbl = QLabel(title_text)
+            name_lbl.setStyleSheet("font-weight: 700; font-size: 13px; background: transparent;")
+            top.addWidget(name_lbl)
+            top.addStretch(1)
+
+            tot_lbl = QLabel("Всего: 0 МБ")
+            top.addWidget(tot_lbl)
+            vbox.addLayout(top)
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(6)
+            vbox.addWidget(bar)
+
+            dl_ul_lbl = QLabel("↓ 0 МБ  •  ↑ 0 МБ")
+            dl_ul_lbl.setMinimumWidth(0)
+            dl_ul_lbl.setStyleSheet("font-size: 12px; background: transparent;")
+            vbox.addWidget(dl_ul_lbl)
+            return box, name_lbl, tot_lbl, bar, dl_ul_lbl
+
+        (
+            self._ru_stat_box,
+            self._ru_stat_name,
+            self._ru_stat_total,
+            self._ru_stat_bar,
+            self._ru_stat_dlul,
+        ) = _make_stat_subcard("RU")
+        (
+            self._vpn_stat_box,
+            self._vpn_stat_name,
+            self._vpn_stat_total,
+            self._vpn_stat_bar,
+            self._vpn_stat_dlul,
+        ) = _make_stat_subcard("AmneziaVPN")
+
+        stats_vbox.addLayout(self._stats_grid)
+        self._root.addWidget(self._stats_card)
 
         # External VPN Interception & Physical Adapter Binding Card
         self._net_card = QFrame()
@@ -399,6 +533,9 @@ class DashboardPage(QWidget):
         self._core_ver_lbl = QLabel("—")
         self._core_ver_lbl.setStyleSheet("font-weight: 700;")
 
+        self._core_update_badge = QLabel("")
+        self._core_update_badge.hide()
+
         self._core_status_lbl = QLabel("GitHub: MetaCubeX/mihomo")
         self._core_status_lbl.setObjectName("MutedLabel")
         self._core_status_lbl.setWordWrap(True)
@@ -440,14 +577,12 @@ class DashboardPage(QWidget):
         self._hero.update()
         self._elevate_btn.setText(tr("dash_admin_btn"))
         self._mode_lbl.setText(tr("dash_mode_label"))
-        self._mode_buttons[RoutingMode.SPLIT_RU_VPN].setText(
-            "1. Split RU + VPN" if is_en else "1. Разделение RU + VPN"
-        )
+        self._mode_buttons[RoutingMode.SPLIT_RU_VPN].setText("1. AmneziaVPN + RU")
         self._mode_buttons[RoutingMode.ALL_VPN].setText(
-            "2. All via AmneziaVPN" if is_en else "2. Всё через AmneziaVPN"
+            "2. AmneziaVPN + routes" if is_en else "2. AmneziaVPN + маршруты"
         )
         self._mode_buttons[RoutingMode.ALL_DIRECT].setText(
-            "3. All Direct (RU)" if is_en else "3. Всё через RU (напрямую)"
+            "3. RU + routes" if is_en else "3. RU + маршруты"
         )
         self._ext_lbl.setText(tr("dash_vpn_label"))
         self._nic_lbl.setText(tr("dash_phys_label"))
@@ -458,8 +593,17 @@ class DashboardPage(QWidget):
         self._geo_sources_btn.setText(tr("dash_geo_sources"))
         self._geo_update_btn.setText(tr("dash_geo_update"))
         self._core_lbl.setText(tr("dash_core_label"))
+        self.set_core_update_available(self._core_available_ver)
         self._check_core_btn.setText(tr("dash_core_check"))
         self._update_core_btn.setText(tr("dash_core_update"))
+        self._stats_title.setText("Traffic Statistics" if is_en else "Статистика трафика")
+        self._stats_period_btns["1h"].setText("1 Hour" if is_en else "За час")
+        self._stats_period_btns["1d"].setText("1 Day" if is_en else "За день")
+        self._stats_period_btns["1m"].setText("1 Month" if is_en else "За месяц")
+        self._stats_reset_all_btn.setToolTip(
+            "Reset selected period statistics" if is_en else "Сбросить статистику за выбранный период"
+        )
+        self.update_traffic_stats(*self._last_stats_bytes)
         self._ks_label.setText(
             "⚠  No response via physical adapter while AmneziaVPN is active. "
             "Open AmneziaVPN → Connection settings and make sure KillSwitch is disabled."
@@ -531,6 +675,11 @@ class DashboardPage(QWidget):
             self._compact_core = compact_core
             self._rebuild_core_layout(compact_core)
 
+    def _toggle_speed_units(self) -> None:
+        self._use_bits_speed = not self._use_bits_speed
+        for card in self._cards.values():
+            card.set_use_bits(self._use_bits_speed)
+
     def _rebuild_mode_layout(self, compact: bool) -> None:
         _detach_layout_items(self._mode_grid)
         modes_order = (
@@ -566,6 +715,18 @@ class DashboardPage(QWidget):
             self._cards_grid.addWidget(vpn_card, 1, 0)
             self._cards_grid.setColumnStretch(0, 1)
             self._cards_grid.setColumnStretch(1, 0)
+
+        _detach_layout_items(self._stats_grid)
+        if not compact:
+            self._stats_grid.addWidget(self._ru_stat_box, 0, 0)
+            self._stats_grid.addWidget(self._vpn_stat_box, 0, 1)
+            self._stats_grid.setColumnStretch(0, 1)
+            self._stats_grid.setColumnStretch(1, 1)
+        else:
+            self._stats_grid.addWidget(self._ru_stat_box, 0, 0)
+            self._stats_grid.addWidget(self._vpn_stat_box, 1, 0)
+            self._stats_grid.setColumnStretch(0, 1)
+            self._stats_grid.setColumnStretch(1, 0)
 
     def _rebuild_net_layout(self, compact: bool) -> None:
         _detach_layout_items(self._net_vbox)
@@ -632,6 +793,7 @@ class DashboardPage(QWidget):
             row.setSpacing(8)
             row.addWidget(self._core_lbl)
             row.addWidget(self._core_ver_lbl)
+            row.addWidget(self._core_update_badge)
             row.addWidget(self._core_status_lbl, 1)
             row.addWidget(self._check_core_btn)
             row.addWidget(self._update_core_btn)
@@ -641,6 +803,7 @@ class DashboardPage(QWidget):
             top.setSpacing(8)
             top.addWidget(self._core_lbl)
             top.addWidget(self._core_ver_lbl)
+            top.addWidget(self._core_update_badge)
             top.addWidget(self._core_status_lbl, 1)
             self._core_container.addLayout(top)
 
@@ -659,6 +822,8 @@ class DashboardPage(QWidget):
         for card in self._cards.values():
             card.apply_theme(palette)
         self._refresh_mode_buttons()
+        self._refresh_stats_theme()
+        self._refresh_update_badges_theme()
         self._core_ver_lbl.setStyleSheet(f"font-weight: 700; color: {palette.accent};")
 
     def _on_mode_btn_clicked(self, mode: RoutingMode) -> None:
@@ -667,12 +832,16 @@ class DashboardPage(QWidget):
         self._current_mode = mode
         self._hero.set_routing_mode(mode)
         self._refresh_mode_buttons()
+        self._refresh_stats_theme()
+        self._refresh_update_badges_theme()
         self.mode_changed.emit(mode)
 
     def set_routing_mode(self, mode: RoutingMode) -> None:
         self._current_mode = mode
         self._hero.set_routing_mode(mode)
         self._refresh_mode_buttons()
+        self._refresh_stats_theme()
+        self._refresh_update_badges_theme()
 
     def _refresh_mode_buttons(self) -> None:
         p = self._palette
@@ -771,6 +940,97 @@ class DashboardPage(QWidget):
         self._check_core_btn.setEnabled(not busy)
         self._update_core_btn.setEnabled(not busy)
 
+    def set_core_update_available(self, latest_ver: str) -> None:
+        self._core_available_ver = (latest_ver or "").strip()
+        if not self._core_available_ver:
+            self._core_update_badge.hide()
+            return
+        en = get_language() == "en"
+        self._core_update_badge.setText(
+            f"● Update available: {self._core_available_ver}"
+            if en else
+            f"● Доступно обновление: {self._core_available_ver}"
+        )
+        self._core_update_badge.show()
+        self._refresh_update_badges_theme()
+
+    def _refresh_update_badges_theme(self) -> None:
+        p = self._palette
+        self._core_update_badge.setStyleSheet(
+            f"background-color: {p.tunnel1_bg}; color: {p.tunnel1_color}; "
+            f"border: 1px solid {p.tunnel1_color}; border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
+        )
+
+    def _on_stats_period_clicked(self, period: str) -> None:
+        if period == self._stats_period:
+            return
+        self._stats_period = period
+        self._refresh_stats_theme()
+        self.stats_period_changed.emit(period)
+
+    def get_selected_stats_period(self) -> str:
+        return self._stats_period
+
+    def _refresh_stats_theme(self) -> None:
+        p = self._palette
+        for pkey, btn in self._stats_period_btns.items():
+            if pkey == self._stats_period:
+                btn.setStyleSheet(
+                    f"background-color: {p.tunnel1_bg}; color: {p.tunnel1_color}; "
+                    f"border: 1.5px solid {p.tunnel1_color}; border-radius: 7px; padding: 0 10px; font-size: 12px; font-weight: 700;"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"background-color: transparent; color: {p.text_secondary}; "
+                    f"border: 1px solid {p.border}; border-radius: 7px; padding: 0 10px; font-size: 12px; font-weight: 600;"
+                )
+        self._stats_reset_all_btn.setIcon(_make_reset_icon(p.text_primary))
+        self._stats_reset_all_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {p.bg_card_alt}; color: {p.text_primary}; "
+            f"border: 1px solid {p.border_strong}; border-radius: 7px; padding: 0px; }}"
+            f"QPushButton:hover {{ color: {p.accent}; border-color: {p.accent}; background-color: {p.tunnel1_bg}; }}"
+        )
+        self._ru_stat_name.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {p.direct_color}; background: transparent;")
+        self._vpn_stat_name.setStyleSheet(f"font-weight: 700; font-size: 13px; color: {p.tunnel1_color}; background: transparent;")
+        self._ru_stat_total.setStyleSheet(
+            f"background-color: {p.direct_bg}; color: {p.direct_color}; "
+            f"border: 1px solid {p.direct_color}; border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 700;"
+        )
+        self._vpn_stat_total.setStyleSheet(
+            f"background-color: {p.tunnel1_bg}; color: {p.tunnel1_color}; "
+            f"border: 1px solid {p.tunnel1_color}; border-radius: 6px; padding: 1px 7px; font-size: 11px; font-weight: 700;"
+        )
+        self._ru_stat_bar.setStyleSheet(
+            f"QProgressBar {{ background-color: {p.border}; border: none; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background-color: {p.direct_color}; border-radius: 3px; }}"
+        )
+        self._vpn_stat_bar.setStyleSheet(
+            f"QProgressBar {{ background-color: {p.border}; border: none; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background-color: {p.tunnel1_color}; border-radius: 3px; }}"
+        )
+        self._ru_stat_dlul.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {p.text_secondary}; background: transparent;")
+        self._vpn_stat_dlul.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {p.text_secondary}; background: transparent;")
+
+    def update_traffic_stats(self, ru_rx: int, ru_tx: int, vpn_rx: int, vpn_tx: int) -> None:
+        self._last_stats_bytes = (ru_rx, ru_tx, vpn_rx, vpn_tx)
+        en = get_language() == "en"
+        ru_tot = ru_rx + ru_tx
+        vpn_tot = vpn_rx + vpn_tx
+        all_tot = ru_tot + vpn_tot
+        prefix = "Total:" if en else "Всего:"
+        self._ru_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(ru_tot, en=en)}")
+        self._vpn_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(vpn_tot, en=en)}")
+        ru_pct = int(round((ru_tot / all_tot) * 100)) if all_tot > 0 else 0
+        vpn_pct = int(round((vpn_tot / all_tot) * 100)) if all_tot > 0 else 0
+        self._ru_stat_bar.setValue(ru_pct)
+        self._vpn_stat_bar.setValue(vpn_pct)
+        self._ru_stat_dlul.setText(
+            f"↓ {format_traffic_mb_gb_tb(ru_rx, en=en)}  •  ↑ {format_traffic_mb_gb_tb(ru_tx, en=en)}"
+        )
+        self._vpn_stat_dlul.setText(
+            f"↓ {format_traffic_mb_gb_tb(vpn_rx, en=en)}  •  ↑ {format_traffic_mb_gb_tb(vpn_tx, en=en)}"
+        )
+
     def _open_geo_sources_dialog(self) -> None:
         dlg = GeoSourcesDialog(self._geoip_url, self._geosite_url, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -803,6 +1063,8 @@ class DashboardPage(QWidget):
         self._current_mode = config.routing_mode
         self._hero.set_routing_mode(config.routing_mode)
         self._refresh_mode_buttons()
+        self._refresh_stats_theme()
+        self._refresh_update_badges_theme()
 
         en = get_language() == "en"
         self._nic_combo.clear()
@@ -906,18 +1168,8 @@ class DashboardPage(QWidget):
             direct_role = "LAN & Anti-Loop only" if en else "Только LAN и Anti-Loop"
             vpn_role = "All traffic (Mode 2)" if en else "Весь трафик (Режим 2)"
         else:
-            parts = ["RU"]
-            if config.bypass_steam:
-                parts.append("Steam")
-            if config.bypass_torrents:
-                parts.append("Torrents" if en else "Торренты")
-            direct_role = " + ".join(parts)
-            vpn_parts = ["Foreign traffic" if en else "Зарубежный трафик"]
-            if not config.bypass_steam:
-                vpn_parts.append("Steam")
-            if not config.bypass_torrents:
-                vpn_parts.append("Torrents" if en else "Торренты")
-            vpn_role = " + ".join(vpn_parts) + (" (Mode 1)" if en else " (Режим 1)")
+            direct_role = "RU"
+            vpn_role = "Foreign traffic (Mode 1)" if en else "Зарубежный трафик (Режим 1)"
 
         self._cards[StreamType.DIRECT].set_node_info(
             f"Physical adapter: {physical_name} (direct, bypassing VPN)"

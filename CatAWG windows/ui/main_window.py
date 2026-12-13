@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QPointF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,6 +30,7 @@ from config_builder.generator import generate_mihomo_config
 from config_builder.models import AppConfig, RoutingMode, StreamType
 from core.engine import GatewayEngine, GatewayState
 from core.state_store import StateStore
+from core.traffic_stats import PeriodKey, TrafficStatsStore
 from core.updater import (
     CoreCheckWorker,
     CoreDownloadWorker,
@@ -199,7 +201,9 @@ class MainWindow(QMainWindow):
         self._stop_worker: Optional[GatewayActionWorker] = None
         self._env_worker: Optional[EnvRefreshWorker] = None
         self._geo_worker: Optional[GeodataUpdateWorker] = None
+        self._geo_is_auto: bool = False
         self._core_check_worker: Optional[CoreCheckWorker] = None
+        self._core_check_is_auto: bool = False
         self._core_dl_worker: Optional[CoreDownloadWorker] = None
         self._core_install_worker: Optional[CoreInstallWorker] = None
         self._pending_core_swap: Optional[tuple[str, Path, bool]] = None
@@ -207,12 +211,26 @@ class MainWindow(QMainWindow):
         self._log_worker: Optional[CoreLogWorker] = None
         self._latency_worker: Optional[LatencyProbeWorker] = None
         self._vpn_watcher: Optional[ExternalVpnWatcher] = None
+        self._traffic_stats = TrafficStatsStore()
 
         self._build_ui()
         self._setup_tray()
         self._apply_theme(self._config.theme)
+        self._refresh_traffic_stats_ui()
         self._refresh_environment_async(force_refresh=True)
         self._start_external_vpn_watcher()
+
+        self._core_auto_check_timer = QTimer(self)
+        self._core_auto_check_timer.setInterval(24 * 60 * 60 * 1000)
+        self._core_auto_check_timer.timeout.connect(lambda: self._maybe_auto_check_core(force=True))
+        self._core_auto_check_timer.start()
+        QTimer.singleShot(4500, self._maybe_auto_check_core)
+
+        self._geo_auto_timer = QTimer(self)
+        self._geo_auto_timer.setInterval(24 * 60 * 60 * 1000)
+        self._geo_auto_timer.timeout.connect(lambda: self._maybe_auto_update_geodata(force=True))
+        self._geo_auto_timer.start()
+        QTimer.singleShot(6500, self._maybe_auto_update_geodata)
 
     def _threadsafe_engine_log(self, level: str, message: str) -> None:
         self.engine_log_signal.emit(level, message)
@@ -263,6 +281,9 @@ class MainWindow(QMainWindow):
             btn.setObjectName("NavButton")
             btn.setToolTip(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if idx == 3:
+                btn.setIcon(self._make_about_icon())
+                btn.setIconSize(QSize(18, 18))
             btn.clicked.connect(lambda _c=False, i=idx: self._switch_page(i))
             self._nav_buttons.append(btn)
             self._sb_layout.addWidget(btn)
@@ -342,14 +363,14 @@ class MainWindow(QMainWindow):
         self._dashboard_page.geodata_urls_changed.connect(self._on_geodata_urls_changed)
         self._dashboard_page.check_core_requested.connect(self._on_check_core_requested)
         self._dashboard_page.update_core_requested.connect(self._on_update_core_requested)
+        self._dashboard_page.stats_period_changed.connect(self._refresh_traffic_stats_ui)
+        self._dashboard_page.stats_reset_requested.connect(self._on_reset_traffic_stats)
 
         # Immediately hydrate saved MTU and GeoData URLs on startup (before async env refresh finishes)
         self._dashboard_page.set_mtu_value(self._config.tun_mtu)
         self._dashboard_page.set_geodata_urls(self._config.geoip_url, self._config.geosite_url)
 
         self._routing_page.mode_changed.connect(self._on_routing_mode_changed)
-        self._routing_page.bypass_steam_changed.connect(self._on_bypass_steam_changed)
-        self._routing_page.bypass_torrents_changed.connect(self._on_bypass_torrents_changed)
         self._routing_page.config_changed.connect(self._on_config_changed)
         self._routing_page.yaml_tab_opened.connect(self._refresh_routing_yaml_tab)
         self._diagnostics_page.preview_config_requested.connect(self._show_config_preview)
@@ -422,6 +443,7 @@ class MainWindow(QMainWindow):
 
     def _on_routing_mode_changed(self, mode: RoutingMode) -> None:
         self._config.routing_mode = mode
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._dashboard_page.set_routing_mode(mode)
         self._routing_page.set_routing_mode(mode)
@@ -430,36 +452,6 @@ class MainWindow(QMainWindow):
         self._dashboard_page.refresh_stream_descriptions(self._config, phys_name, self._detected_external_vpn)
         self._diagnostics_page.append_log("INFO", f"Выбран режим маршрутизации: {mode.title_ru}")
 
-        if self._engine.state == GatewayState.RUNNING:
-            self._hot_reload_gateway()
-
-    def _on_bypass_steam_changed(self, enabled: bool) -> None:
-        self._config.bypass_steam = bool(enabled)
-        self._store.save(self._config)
-        self._routing_page.set_bypass_flags(self._config.bypass_steam, self._config.bypass_torrents)
-        phys_name = self._engine.active_adapter.name if self._engine.active_adapter else self._config.selected_interface
-        self._dashboard_page.refresh_stream_descriptions(self._config, phys_name, self._detected_external_vpn)
-        self._diagnostics_page.append_log(
-            "INFO",
-            "Steam (вся локальная сеть): направлен мимо VPN (DIRECT)."
-            if enabled
-            else "Steam: направлен через VPN-туннель (TUNNEL-1).",
-        )
-        if self._engine.state == GatewayState.RUNNING:
-            self._hot_reload_gateway()
-
-    def _on_bypass_torrents_changed(self, enabled: bool) -> None:
-        self._config.bypass_torrents = bool(enabled)
-        self._store.save(self._config)
-        self._routing_page.set_bypass_flags(self._config.bypass_steam, self._config.bypass_torrents)
-        phys_name = self._engine.active_adapter.name if self._engine.active_adapter else self._config.selected_interface
-        self._dashboard_page.refresh_stream_descriptions(self._config, phys_name, self._detected_external_vpn)
-        self._diagnostics_page.append_log(
-            "INFO",
-            "Торренты: направлены мимо VPN (DIRECT)."
-            if enabled
-            else "Торренты: направлены через VPN-туннель (TUNNEL-1).",
-        )
         if self._engine.state == GatewayState.RUNNING:
             self._hot_reload_gateway()
 
@@ -475,13 +467,14 @@ class MainWindow(QMainWindow):
             ("🏠", f"🏠  {tr('nav_home')}", tr("nav_home")),
             ("🧭", f"🧭  {tr('nav_routing')}", tr("nav_routing")),
             ("🩺", f"🩺  {tr('nav_diagnostics')}", tr("nav_diagnostics")),
-            ("ℹ", f"ℹ  {tr('nav_about')}", tr("nav_about")),
+            ("", f"  {tr('nav_about')}", tr("nav_about")),
         ]
 
     def _on_language_changed(self) -> None:
         lang = str(self._lang_combo.currentData() or "ru")
         self._config.language = lang
         set_language(lang)
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._retranslate_ui()
 
@@ -518,6 +511,7 @@ class MainWindow(QMainWindow):
     def _on_theme_changed(self) -> None:
         theme_pref = str(self._theme_combo.currentData() or "auto")
         self._config.theme = theme_pref
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._apply_theme(theme_pref)
 
@@ -603,6 +597,7 @@ class MainWindow(QMainWindow):
     def _on_dashboard_mtu_changed(self, mtu: int) -> None:
         self._config.tun_mtu = mtu
         self._config.tun_mtu_user_set = True
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._diagnostics_page.append_log("INFO", f"Установлен MTU (YAML tun.mtu) = {mtu} байт.")
         if self._engine.state == GatewayState.RUNNING:
@@ -612,19 +607,32 @@ class MainWindow(QMainWindow):
     def _on_geodata_urls_changed(self, geoip_url: str, geosite_url: str) -> None:
         self._config.geoip_url = geoip_url
         self._config.geosite_url = geosite_url
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._diagnostics_page.append_log(
             "INFO",
             f"Обновлены источники правил: geoip={geoip_url} | geosite={geosite_url}",
         )
 
-    def _on_update_geodata_requested(self) -> None:
+    def _maybe_auto_update_geodata(self, force: bool = False) -> None:
+        if not force and (time.time() - self._config.last_geo_update_ts < 24 * 3600):
+            return
         if self._geo_worker is not None and self._geo_worker.isRunning():
             return
-        self._dashboard_page.set_geodata_status("Скачивание GeoIP и GeoSite...", busy=True)
+        self._start_geodata_update(is_auto=True)
+
+    def _on_update_geodata_requested(self) -> None:
+        self._start_geodata_update(is_auto=False)
+
+    def _start_geodata_update(self, is_auto: bool) -> None:
+        if self._geo_worker is not None and self._geo_worker.isRunning():
+            return
+        self._geo_is_auto = is_auto
+        if not is_auto:
+            self._dashboard_page.set_geodata_status("Скачивание GeoIP и GeoSite...", busy=True)
         self._diagnostics_page.append_log(
             "INFO",
-            f"Запущено обновление GeoIP/GeoSite ({self._config.geoip_url})...",
+            f"Запущено {'автообновление' if is_auto else 'обновление'} GeoIP/GeoSite ({self._config.geoip_url})...",
         )
         self._geo_worker = GeodataUpdateWorker(
             geoip_url=self._config.geoip_url,
@@ -632,33 +640,68 @@ class MainWindow(QMainWindow):
             home_dir=self._engine.home_dir,
             parent=self,
         )
-        self._geo_worker.progress.connect(lambda msg: self._dashboard_page.set_geodata_status(msg, busy=True))
+        if not is_auto:
+            self._geo_worker.progress.connect(lambda msg: self._dashboard_page.set_geodata_status(msg, busy=True))
         self._geo_worker.finished_update.connect(self._on_geodata_update_finished)
         self._geo_worker.start()
 
     def _on_geodata_update_finished(self, ok: bool, message: str) -> None:
+        is_auto = self._geo_is_auto
+        self._geo_is_auto = False
         self._diagnostics_page.append_log("INFO" if ok else "ERROR", message)
         geo_stat = get_geodata_status(self._engine.home_dir)
         self._dashboard_page.set_geodata_status(self._format_geodata_status(geo_stat), busy=False)
         if ok:
+            self._config.last_geo_update_ts = time.time()
+            self._store.save(self._config)
             if self._engine.state == GatewayState.RUNNING:
                 self._hot_reload_gateway()
-            QMessageBox.information(self, "Базы правил обновлены", message)
-        else:
+            if not is_auto:
+                QMessageBox.information(self, "Базы правил обновлены", message)
+        elif not is_auto:
             QMessageBox.warning(self, "Ошибка обновления GeoIP / GeoSite", message)
+
+    def _maybe_auto_check_core(self, force: bool = False) -> None:
+        if not force and (time.time() - self._config.last_core_check_ts < 24 * 3600):
+            return
+        if self._core_check_worker is not None and self._core_check_worker.isRunning():
+            return
+        local_ver = str(self._cached_env.get("core_version") or "")
+        if not local_ver or local_ver == "unknown":
+            local_ver, _ = self._engine.get_local_mihomo_version()
+        if not local_ver or local_ver == "unknown":
+            return
+        self._core_check_is_auto = True
+        self._core_check_worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
+        self._core_check_worker.finished_check.connect(self._on_core_check_finished)
+        self._core_check_worker.start()
 
     def _on_check_core_requested(self) -> None:
         if self._core_check_worker is not None and self._core_check_worker.isRunning():
             return
+        self._core_check_is_auto = False
         local_ver = str(self._cached_env.get("core_version") or "unknown")
         self._dashboard_page.set_core_status("Проверка последнего релиза Mihomo на GitHub...", busy=True)
         self._core_check_worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
         self._core_check_worker.finished_check.connect(self._on_core_check_finished)
         self._core_check_worker.start()
 
-    def _on_core_check_finished(self, ok: bool, _local_ver: str, _latest_ver: str, message: str) -> None:
+    def _on_core_check_finished(self, ok: bool, local_ver: str, latest_ver: str, message: str) -> None:
+        is_auto = self._core_check_is_auto
+        self._core_check_is_auto = False
+        if ok:
+            self._config.last_core_check_ts = time.time()
+            self._store.save(self._config)
+        elif is_auto:
+            return
+
         self._dashboard_page.set_core_status(message, busy=False)
         self._diagnostics_page.append_log("INFO" if ok else "WARNING", message)
+
+        if ok and latest_ver and latest_ver.lstrip("v") != local_ver.lstrip("v"):
+            self._dashboard_page.set_core_update_available(latest_ver)
+        elif ok:
+            self._dashboard_page.set_core_update_available("")
 
     def _on_update_core_requested(self) -> None:
         if self._core_dl_worker is not None and self._core_dl_worker.isRunning():
@@ -704,6 +747,7 @@ class MainWindow(QMainWindow):
         en = get_language() == "en"
         if ok:
             self._dashboard_page.set_core_info(ver, path_or_err)
+            self._dashboard_page.set_core_update_available("")
             status_msg = (
                 f"Core updated to {ver} ({tag})." if en else f"Ядро обновлено до {ver} ({tag})."
             )
@@ -732,6 +776,7 @@ class MainWindow(QMainWindow):
 
     def _on_interface_changed(self, iface_name: str) -> None:
         self._config.selected_interface = iface_name
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._refresh_environment_async(force_refresh=False)
         if self._engine.state == GatewayState.RUNNING:
@@ -739,6 +784,7 @@ class MainWindow(QMainWindow):
 
     def _on_external_vpn_selection_changed(self, vpn_name: str) -> None:
         self._config.external_vpn_adapter = vpn_name
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         if self._vpn_watcher is not None:
             self._vpn_watcher.set_preferred_name(vpn_name)
@@ -750,6 +796,7 @@ class MainWindow(QMainWindow):
         return self._engine.active_external_vpn is not None or self._detected_external_vpn is not None
 
     def _on_config_changed(self) -> None:
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         if self._engine.state == GatewayState.RUNNING:
             self._hot_reload_gateway()
@@ -785,6 +832,7 @@ class MainWindow(QMainWindow):
         if cur_mtu != self._config.tun_mtu:
             self._config.tun_mtu = cur_mtu
             self._config.tun_mtu_user_set = True
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._set_ui_state(GatewayState.STARTING, "Поднятие CatAWG и настройка перехвата маршрутов...")
         self._action_worker = GatewayActionWorker(self._engine, "start", self._config, self)
@@ -806,6 +854,7 @@ class MainWindow(QMainWindow):
             return
         if self._action_worker is not None and self._action_worker.isRunning():
             return
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._action_worker = GatewayActionWorker(self._engine, "reload", self._config, self)
         self._action_worker.finished_result.connect(self._on_action_finished)
@@ -934,7 +983,7 @@ class MainWindow(QMainWindow):
             secret=self._engine.api_secret,
             parent=self,
         )
-        self._conn_worker.snapshot_ready.connect(self._dashboard_page.update_telemetry)
+        self._conn_worker.snapshot_ready.connect(self._on_telemetry_snapshot)
         self._conn_worker.start()
 
         self._log_worker = CoreLogWorker(
@@ -953,6 +1002,25 @@ class MainWindow(QMainWindow):
         )
         self._latency_worker.latencies_ready.connect(self._on_latencies_ready)
         self._latency_worker.start()
+
+    def _on_telemetry_snapshot(self, snap) -> None:
+        self._dashboard_page.update_telemetry(snap)
+        ru_rx = int(snap.rx_delta_bytes.get(StreamType.DIRECT, 0))
+        ru_tx = int(snap.tx_delta_bytes.get(StreamType.DIRECT, 0))
+        vpn_rx = int(snap.rx_delta_bytes.get(StreamType.TUNNEL_1, 0)) + int(snap.rx_delta_bytes.get(StreamType.TUNNEL_2, 0))
+        vpn_tx = int(snap.tx_delta_bytes.get(StreamType.TUNNEL_1, 0)) + int(snap.tx_delta_bytes.get(StreamType.TUNNEL_2, 0))
+        if ru_rx or ru_tx or vpn_rx or vpn_tx:
+            self._traffic_stats.record_delta(ru_rx, ru_tx, vpn_rx, vpn_tx)
+            self._refresh_traffic_stats_ui()
+
+    def _refresh_traffic_stats_ui(self, _period: str = "") -> None:
+        period = self._dashboard_page.get_selected_stats_period()
+        ru_rx, ru_tx, vpn_rx, vpn_tx = self._traffic_stats.get_totals(period)  # type: ignore[arg-type]
+        self._dashboard_page.update_traffic_stats(ru_rx, ru_tx, vpn_rx, vpn_tx)
+
+    def _on_reset_traffic_stats(self, period: str) -> None:
+        self._traffic_stats.reset(period=period)  # type: ignore[arg-type]
+        self._refresh_traffic_stats_ui()
 
     def _on_latencies_ready(self, latencies: dict[StreamType, Optional[int]]) -> None:
         self._dashboard_page.update_latencies(latencies)
@@ -1052,6 +1120,23 @@ class MainWindow(QMainWindow):
         painter.end()
         return QIcon(pm)
 
+    @staticmethod
+    def _make_about_icon() -> QIcon:
+        pm = QPixmap(20, 20)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#3B82F6"))
+        painter.drawRoundedRect(1, 1, 18, 18, 5.5, 5.5)
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawEllipse(QPointF(10.0, 6.2), 1.35, 1.35)
+        stem_pen = QPen(QColor("#FFFFFF"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(stem_pen)
+        painter.drawLine(QPointF(10.0, 9.5), QPointF(10.0, 14.5))
+        painter.end()
+        return QIcon(pm)
+
     def _update_sidebar_arrow_icon(self) -> None:
         direction = "right" if self._sidebar_collapsed else "left"
         self._sidebar_toggle_btn.setIcon(self._make_chevron_icon(direction, self._palette.text_primary))
@@ -1059,6 +1144,7 @@ class MainWindow(QMainWindow):
     def _toggle_sidebar(self) -> None:
         self._sidebar_collapsed = not self._sidebar_collapsed
         self._config.sidebar_collapsed = self._sidebar_collapsed
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._apply_sidebar_layout(force=True)
 
@@ -1171,6 +1257,7 @@ class MainWindow(QMainWindow):
         if self._dashboard_page.current_mtu() != self._config.tun_mtu:
             self._config.tun_mtu = self._dashboard_page.current_mtu()
             self._config.tun_mtu_user_set = True
+        self._traffic_stats.save(force=True)
         self._store.save(self._config)
         self._tray.hide()
 

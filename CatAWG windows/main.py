@@ -8,6 +8,7 @@ import signal
 import sys
 
 from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -67,6 +68,10 @@ def main() -> int:
     app.setApplicationName("CatAWG")
     app.setOrganizationName("CatAWG")
     app.setQuitOnLastWindowClosed(False)
+    app_font = QFont("Segoe UI Variable Text", 10)
+    app_font.setWeight(QFont.Weight.Medium)
+    app_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    app.setFont(app_font)
 
     wheel_filter = NoWheelControlFilter(app)
     app.installEventFilter(wheel_filter)

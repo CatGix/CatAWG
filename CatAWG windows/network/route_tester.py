@@ -70,7 +70,7 @@ def _describe_layer(rule_type: str, target_raw: str, mode: RoutingMode, en: bool
         return "AI Kill-Switch — Blocked while AmneziaVPN is offline (REJECT)" if en else "AI Kill-Switch — Заблокировано, пока AmneziaVPN выключена (REJECT)"
     if rule_type in ("PROCESS-PATH-REGEX",):
         return "Layer 0 — Anti-Loop (VPN Client Path)" if en else "Слой 0 — Anti-Loop (Путь процесса VPN-клиента)"
-    if mode == RoutingMode.ALL_DIRECT:
+    if mode == RoutingMode.ALL_DIRECT and rule_type == "MATCH":
         return "Mode 3 — All Direct (RU)" if en else "Режим 3 — Всё через RU-трафик (напрямую)"
     if mode == RoutingMode.ALL_VPN and rule_type == "MATCH":
         return "Mode 2 — All via AmneziaVPN" if en else "Режим 2 — Всё через AmneziaVPN"
@@ -124,7 +124,7 @@ def test_route(
         resolved_ips = [normalized]
     else:
         normalized = sanitize_domain(query_core)
-        has_custom_cidr = any(r.enabled and r.rule_type.value == "IP-CIDR" for r in app_config.rules)
+        has_custom_cidr = any(r.enabled and r.rule_type.value == "IP-CIDR" for r in app_config.effective_rules)
         if resolve_dns or has_custom_cidr:
             resolved_ips = _resolve_ips_quick(normalized)
 
@@ -275,14 +275,6 @@ def test_route(
 
         elif rtype == "GEOSITE" and not is_ip and not is_exe:
             cat = rval.lower()
-            if cat == "steam" and (
-                _domain_matches_suffix(normalized, "steampowered.com")
-                or _domain_matches_suffix(normalized, "steamcontent.com")
-                or _domain_matches_suffix(normalized, "steamcommunity.com")
-                or _domain_matches_suffix(normalized, "steamstatic.com")
-                or _domain_matches_suffix(normalized, "steamserver.net")
-            ):
-                return _build_result(rtarget, rule_str, rtype)
             if cat == "google" and (
                 _domain_matches_suffix(normalized, "google.com")
                 or _domain_matches_suffix(normalized, "youtube.com")

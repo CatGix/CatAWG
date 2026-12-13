@@ -33,6 +33,26 @@ def format_bytes(num_bytes: int) -> str:
     return f"{val:.1f} TB"
 
 
+def format_traffic_mb_gb_tb(num_bytes: float, en: bool = False) -> str:
+    """Format cumulative traffic starting in MB, auto-scaling to GB and TB."""
+    mb = max(0.0, float(num_bytes)) / (1024.0 * 1024.0)
+    if mb < 1024.0:
+        unit = "MB" if en else "МБ"
+        if mb <= 0.0:
+            return f"0 {unit}"
+        txt = f"{mb:.1f}".rstrip("0").rstrip(".")
+        return f"{txt} {unit}"
+    gb = mb / 1024.0
+    if gb < 1024.0:
+        unit = "GB" if en else "ГБ"
+        txt = f"{gb:.2f}".rstrip("0").rstrip(".")
+        return f"{txt} {unit}"
+    tb = gb / 1024.0
+    unit = "TB" if en else "ТБ"
+    txt = f"{tb:.2f}".rstrip("0").rstrip(".")
+    return f"{txt} {unit}"
+
+
 def format_latency(ms: Optional[int]) -> str:
     """Format ping latency in milliseconds."""
     if ms is None or ms < 0:
