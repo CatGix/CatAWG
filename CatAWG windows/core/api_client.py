@@ -1,0 +1,209 @@
+"""Mihomo external-controller REST API client (thread-safe, strictly bypassing system HTTP proxy)."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote
+
+import requests
+
+from config_builder.generator import (
+    DIRECT_PHYSICAL_PROXY_NAME,
+    TUNNEL_1_PROXY_NAME,
+    TUNNEL_2_PROXY_NAME,
+)
+from config_builder.models import StreamType
+
+logger = logging.getLogger("netgate.api_client")
+
+# Always bypass system proxies for local loopback controller calls
+_NO_PROXY = {"http": None, "https": None}
+
+
+class MihomoApiClient:
+    """Thread-safe REST client for Mihomo external-controller using per-thread HTTP sessions."""
+
+    def __init__(self, port: int = 9090, secret: str = "") -> None:
+        self._lock = threading.RLock()
+        self.port = port
+        self.secret = secret
+        self._tls = threading.local()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False  # Ignore HTTP_PROXY / HTTPS_PROXY env vars
+            self._tls.session = sess
+        return sess
+
+    def _endpoint_and_headers(self) -> tuple[str, dict[str, str]]:
+        with self._lock:
+            port = self.port
+            secret = self.secret
+        headers = {"Content-Type": "application/json"}
+        if secret:
+            headers["Authorization"] = f"Bearer {secret}"
+        return f"http://127.0.0.1:{port}", headers
+
+    @property
+    def base_url(self) -> str:
+        with self._lock:
+            return f"http://127.0.0.1:{self.port}"
+
+    def configure(self, port: int, secret: str) -> None:
+        with self._lock:
+            self.port = int(port)
+            self.secret = str(secret)
+
+    def is_alive(self, timeout: float = 1.0) -> bool:
+        base, headers = self._endpoint_and_headers()
+        try:
+            resp = self._get_session().get(
+                f"{base}/version",
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                return False
+            data = resp.json()
+            return isinstance(data, dict) and "version" in data
+        except (requests.RequestException, ValueError):
+            return False
+
+    def get_version(self) -> Optional[dict[str, Any]]:
+        base, headers = self._endpoint_and_headers()
+        try:
+            resp = self._get_session().get(
+                f"{base}/version",
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=2.0,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+        except (requests.RequestException, ValueError):
+            pass
+        return None
+
+    def get_proxies(self) -> dict[str, Any]:
+        base, headers = self._endpoint_and_headers()
+        try:
+            resp = self._get_session().get(
+                f"{base}/proxies",
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=3.0,
+            )
+            if resp.status_code == 200:
+                return resp.json().get("proxies", {})
+        except (requests.RequestException, ValueError) as exc:
+            logger.debug("get_proxies failed: %s", exc)
+        return {}
+
+    def test_proxy_delay(
+        self,
+        proxy_name: str,
+        test_url: str = "https://www.gstatic.com/generate_204",
+        timeout_ms: int = 3000,
+    ) -> Optional[int]:
+        """Measure latency (ms) through a named Mihomo proxy/outbound."""
+        base, headers = self._endpoint_and_headers()
+        encoded = quote(proxy_name, safe="")
+        try:
+            resp = self._get_session().get(
+                f"{base}/proxies/{encoded}/delay",
+                params={"url": test_url, "timeout": timeout_ms},
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=(timeout_ms / 1000.0) + 1.2,
+            )
+            if resp.status_code == 200:
+                delay = resp.json().get("delay")
+                return int(delay) if delay is not None else None
+        except (requests.RequestException, ValueError):
+            pass
+        return None
+
+    def test_stream_latency(
+        self,
+        stream: StreamType,
+        has_tunnel_1: bool,
+        has_tunnel_2: bool,
+    ) -> Optional[int]:
+        """Measure latency strictly bound to the target stream's Mihomo outbound (never leaks across TUN)."""
+        if stream == StreamType.DIRECT:
+            delay = self.test_proxy_delay(
+                DIRECT_PHYSICAL_PROXY_NAME,
+                test_url="https://ya.ru",
+                timeout_ms=2200,
+            )
+            if delay is not None:
+                return delay
+            return self.test_proxy_delay(
+                DIRECT_PHYSICAL_PROXY_NAME,
+                test_url="http://cp.cloudflare.com/generate_204",
+                timeout_ms=2200,
+            )
+
+        if stream == StreamType.TUNNEL_1:
+            if not has_tunnel_1:
+                return None
+            return self.test_proxy_delay(TUNNEL_1_PROXY_NAME, timeout_ms=3200)
+
+        if stream == StreamType.TUNNEL_2:
+            if not has_tunnel_2:
+                return None
+            return self.test_proxy_delay(TUNNEL_2_PROXY_NAME, timeout_ms=3200)
+
+        return None
+
+    def reload_config(self, config_path: Path) -> bool:
+        """Hot-reload runtime_config.yaml without tearing down CatAWG."""
+        base, headers = self._endpoint_and_headers()
+        try:
+            resp = self._get_session().put(
+                f"{base}/configs",
+                params={"force": "true"},
+                json={"path": str(config_path.resolve())},
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=5.0,
+            )
+            return resp.status_code in (200, 204)
+        except requests.RequestException as exc:
+            logger.error("Config hot-reload failed: %s", exc)
+            return False
+
+    def close_all_connections(self, timeout: float = 0.5) -> None:
+        """Politely close active tracked connections prior to graceful shutdown."""
+        base, headers = self._endpoint_and_headers()
+        try:
+            self._get_session().delete(
+                f"{base}/connections",
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=timeout,
+            )
+        except requests.RequestException:
+            pass
+
+    def disable_tun(self, timeout: float = 1.2) -> bool:
+        """Cleanly close CatAWG inside Mihomo (sing-tun Close) before stopping the process."""
+        base, headers = self._endpoint_and_headers()
+        try:
+            resp = self._get_session().patch(
+                f"{base}/configs",
+                json={"tun": {"enable": False}},
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=timeout,
+            )
+            return resp.status_code in (200, 204)
+        except requests.RequestException as exc:
+            logger.debug("disable_tun PATCH failed: %s", exc)
+            return False

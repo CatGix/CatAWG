@@ -1,0 +1,33 @@
+# Python кэш и виртуальные окружения
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Сборки и финальные установщики (установщики грузятся в Releases)
+dist/
+build_output/
+Final Builds/
+*.exe
+*.pkg
+*.dmg
+*.spec.bak
+
+# Личные настройки, логи и рантайм-данные
+data/
+*.log
+*.pid
+
+# Тяжёлые бинарники и geodata (скачиваются скриптом при сборке)
+assets/bin/mihomo
+assets/bin/mihomo.exe
+assets/bin/wintun.dll
+assets/geodata/*.dat
+
+# Системный мусор Windows и macOS
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp

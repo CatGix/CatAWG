@@ -1,0 +1,493 @@
+"""macOS routing table hygiene, external VPN /1 & /32 route preservation, and Zero-DNS-Leak shield."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Iterable, Optional
+
+from network.interface_detector import get_network_service_for_device, is_tun_adapter_present
+from utils.logger import get_app_data_dir
+
+logger = logging.getLogger("netgate.route_guard")
+
+INTERCEPT_VPN_METRIC = 500
+NETGATE_TUN_METRIC = 1
+SHIELD_HIJACK_DNS = "198.19.0.2"
+NRPT_SHIELD_COMMENT = "CatAWG_DNS_Shield"
+
+_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
+def _backup_file() -> Path:
+    return get_app_data_dir() / "intercept_metric_backup.json"
+
+
+def has_pending_route_backup() -> bool:
+    """Return True if an uncleaned route/DNS backup file exists from an abnormal shutdown."""
+    try:
+        return _backup_file().is_file()
+    except OSError:
+        return False
+
+
+def _sanitize_ipv4_addr(raw: str, default: str = "") -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    try:
+        ip = ipaddress.ip_address(s)
+        return str(ip) if ip.version == 4 else default
+    except ValueError:
+        return default
+
+
+def _sanitize_ipv4_cidrs(items: Optional[Iterable[object]], only_slash32: bool = False) -> list[str]:
+    clean: list[str] = []
+    seen: set[str] = set()
+    for raw in (items or ()):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        try:
+            net = ipaddress.ip_network(s, strict=False)
+        except ValueError:
+            continue
+        if net.version != 4:
+            continue
+        if only_slash32 and net.prefixlen != 32:
+            continue
+        canon = str(net)
+        if canon not in seen:
+            seen.add(canon)
+            clean.append(canon)
+    return clean
+
+
+def _sanitize_iface(raw: str) -> str:
+    s = str(raw or "").strip()
+    return s if _SAFE_IFACE_RE.match(s) else ""
+
+
+def _run_root_cmd(args: list[str], timeout: float = 5.0) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        out = (proc.stdout or proc.stderr or "").strip()
+        return proc.returncode == 0, out
+    except Exception as exc:
+        logger.debug("Command %s failed: %s", args, exc)
+        return False, str(exc)
+
+
+def flush_macos_dns_cache() -> None:
+    """Flush macOS mDNSResponder cache."""
+    if sys.platform != "darwin":
+        return
+    _run_root_cmd(["/usr/bin/dscacheutil", "-flushcache"], timeout=3.0)
+    if os.geteuid() == 0:
+        _run_root_cmd(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout=3.0)
+
+
+def flush_windows_dns_cache() -> None:
+    """Cross-platform alias kept for API parity with Windows codebase."""
+    flush_macos_dns_cache()
+
+
+def _get_service_dns_servers(service_name: str) -> list[str]:
+    if not service_name:
+        return []
+    ok, out = _run_root_cmd(["/usr/sbin/networksetup", "-getdnsservers", service_name], timeout=4.0)
+    if not ok or not out:
+        return []
+    if "aren't any dns servers" in out.lower() or "there aren't any" in out.lower():
+        return []
+    servers: list[str] = []
+    for line in out.splitlines():
+        s = line.strip()
+        if s and _sanitize_ipv4_addr(s):
+            servers.append(s)
+    return servers
+
+
+def _set_service_dns_servers(service_name: str, servers: list[str]) -> bool:
+    if not service_name or os.geteuid() != 0:
+        return False
+    args = ["/usr/sbin/networksetup", "-setdnsservers", service_name]
+    if servers:
+        args.extend(servers)
+    else:
+        args.append("Empty")
+    ok, _ = _run_root_cmd(args, timeout=5.0)
+    return ok
+
+
+def remove_nrpt_dns_shield() -> bool:
+    """Restore macOS network service DNS servers from backup (macOS equivalent of NRPT shield removal)."""
+    if sys.platform != "darwin":
+        return True
+    bf = _backup_file()
+    if not bf.exists():
+        flush_macos_dns_cache()
+        return True
+    try:
+        data = json.loads(bf.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+
+    svc = str(data.get("dns_shield_service") or "").strip()
+    orig_dns = data.get("dns_shield_original_servers")
+    if svc and os.geteuid() == 0:
+        servers = [str(x) for x in orig_dns] if isinstance(orig_dns, list) else []
+        _set_service_dns_servers(svc, servers)
+        flush_macos_dns_cache()
+    return True
+
+
+def wait_for_tun_creation(
+    device_name: str = "utun19",
+    timeout_sec: float = 6.0,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if is_tun_adapter_present(device_name):
+            return True
+        time.sleep(0.15)
+    return is_tun_adapter_present(device_name)
+
+
+def wait_for_tun_removal(device_name: str = "utun19", timeout_sec: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if not is_tun_adapter_present(device_name):
+            return True
+        time.sleep(0.1)
+    return not is_tun_adapter_present(device_name)
+
+
+def _collect_vpn_dns_prefixes(external_vpn_dns: Optional[list[str]]) -> list[str]:
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    rfc1918_10 = ipaddress.ip_network("10.0.0.0/8")
+    rfc1918_172 = ipaddress.ip_network("172.16.0.0/12")
+
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    has_cgnat = False
+    for raw in (external_vpn_dns or []):
+        s = str(raw).strip()
+        if not s:
+            continue
+        try:
+            ip = ipaddress.ip_address(s)
+        except ValueError:
+            continue
+        if ip.version != 4:
+            continue
+        if ip in cgnat or ip in rfc1918_10 or ip in rfc1918_172:
+            pfx = f"{ip}/32"
+            if pfx not in seen:
+                seen.add(pfx)
+                prefixes.append(pfx)
+            if ip in cgnat:
+                has_cgnat = True
+    if has_cgnat and "100.64.0.0/10" not in seen:
+        prefixes.append("100.64.0.0/10")
+    return prefixes
+
+
+def pre_apply_vpn_routes(
+    external_vpn_name: str,
+    original_metric: Optional[int],
+    physical_adapter_name: str = "",
+    physical_gateway: str = "",
+    external_vpn_dns: Optional[list[str]] = None,
+    vpn_endpoint_cidrs: Optional[list[str]] = None,
+    use_split_slash1: bool = True,
+    enforce_strong_host: bool = True,
+) -> tuple[bool, str]:
+    """Pre-install /32 VPN server bypass routes & internal VPN DNS routes before Mihomo starts."""
+    if sys.platform != "darwin" or os.geteuid() != 0:
+        return True, ""
+
+    clean_phys = _sanitize_iface(physical_adapter_name)
+    clean_vpn = _sanitize_iface(external_vpn_name)
+    clean_gw = _sanitize_ipv4_addr(physical_gateway)
+    vpn_dns_prefixes = _sanitize_ipv4_cidrs(_collect_vpn_dns_prefixes(external_vpn_dns))
+    ep_cidrs = _sanitize_ipv4_cidrs(vpn_endpoint_cidrs, only_slash32=True)
+
+    bf = _backup_file()
+    existing_backup: dict[str, object] = {}
+    if bf.exists():
+        try:
+            existing_backup = json.loads(bf.read_text(encoding="utf-8"))
+        except Exception:
+            existing_backup = {}
+
+    # Ensure interface-scoped default routes for macOS IP_BOUND_IF (crucial for DIRECT-PHYSICAL & TUNNEL-1!)
+    added_ifscope_phys = bool(existing_backup.get("added_ifscope_phys", False))
+    if clean_phys and clean_gw:
+        ok_sp, _ = _run_root_cmd(["/sbin/route", "-n", "add", "-ifscope", clean_phys, "default", clean_gw])
+        if ok_sp:
+            added_ifscope_phys = True
+        else:
+            _run_root_cmd(["/sbin/route", "-n", "change", "-ifscope", clean_phys, "default", clean_gw])
+
+    added_ifscope_vpn = bool(existing_backup.get("added_ifscope_vpn", False))
+    if clean_vpn:
+        ok_sv, _ = _run_root_cmd(["/sbin/route", "-n", "add", "-ifscope", clean_vpn, "default", "-interface", clean_vpn])
+        if ok_sv:
+            added_ifscope_vpn = True
+        else:
+            _run_root_cmd(["/sbin/route", "-n", "change", "-ifscope", clean_vpn, "default", "-interface", clean_vpn])
+
+    added_eps = _sanitize_ipv4_cidrs(
+        existing_backup.get("added_phys_endpoints") if isinstance(existing_backup.get("added_phys_endpoints"), list) else [],
+        only_slash32=True,
+    )
+    if clean_gw:
+        for ep in ep_cidrs:
+            ip_str = ep.split("/", 1)[0]
+            ok, _ = _run_root_cmd(["/sbin/route", "-n", "add", "-host", ip_str, clean_gw])
+            if ok and ep not in added_eps:
+                added_eps.append(ep)
+
+    added_vpn_dns = _sanitize_ipv4_cidrs(
+        existing_backup.get("vpn_dns_prefixes") if isinstance(existing_backup.get("vpn_dns_prefixes"), list) else []
+    )
+    if clean_vpn:
+        for dpfx in vpn_dns_prefixes:
+            ok, _ = _run_root_cmd(["/sbin/route", "-n", "add", "-net", dpfx, "-interface", clean_vpn])
+            if not ok:
+                _run_root_cmd(["/sbin/route", "-n", "change", "-net", dpfx, "-interface", clean_vpn])
+            if dpfx not in added_vpn_dns:
+                added_vpn_dns.append(dpfx)
+
+    existing_backup["external_vpn_name"] = clean_vpn
+    existing_backup["physical_adapter_name"] = clean_phys
+    existing_backup["physical_gateway"] = clean_gw
+    existing_backup["added_phys_endpoints"] = added_eps
+    existing_backup["vpn_dns_prefixes"] = added_vpn_dns
+    existing_backup["added_ifscope_phys"] = added_ifscope_phys
+    existing_backup["added_ifscope_vpn"] = added_ifscope_vpn
+
+    try:
+        bf.write_text(json.dumps(existing_backup, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    return True, "PRE_OK"
+
+
+def apply_intercept_metrics(
+    external_vpn_name: str,
+    original_metric: Optional[int],
+    physical_adapter_name: str = "",
+    physical_gateway: str = "",
+    tun_name: str = "utun19",
+    external_vpn_dns: Optional[list[str]] = None,
+    vpn_endpoint_cidrs: Optional[list[str]] = None,
+    use_split_slash1: bool = True,
+    smhnr_dns_shield: bool = True,
+    enforce_strong_host: bool = True,
+    tun_dns_ip: str = SHIELD_HIJACK_DNS,
+) -> tuple[bool, str]:
+    """Configure macOS routing table & Zero-DNS-Leak shield cleanly."""
+    if sys.platform != "darwin" or os.geteuid() != 0:
+        return True, ""
+
+    clean_phys = _sanitize_iface(physical_adapter_name)
+    clean_vpn = _sanitize_iface(external_vpn_name)
+    clean_tun = _sanitize_iface(tun_name) or "utun19"
+    clean_gw = _sanitize_ipv4_addr(physical_gateway)
+    clean_tun_dns = _sanitize_ipv4_addr(tun_dns_ip, default=SHIELD_HIJACK_DNS)
+    vpn_dns_prefixes = _sanitize_ipv4_cidrs(_collect_vpn_dns_prefixes(external_vpn_dns))
+    ep_cidrs = _sanitize_ipv4_cidrs(vpn_endpoint_cidrs, only_slash32=True)
+
+    bf = _backup_file()
+    existing_backup: dict[str, object] = {}
+    if bf.exists():
+        try:
+            existing_backup = json.loads(bf.read_text(encoding="utf-8"))
+        except Exception:
+            existing_backup = {}
+
+    # Ensure interface-scoped default routes for macOS IP_BOUND_IF (DIRECT-PHYSICAL & TUNNEL-1)
+    if clean_phys and clean_gw:
+        ok_sp, _ = _run_root_cmd(["/sbin/route", "-n", "add", "-ifscope", clean_phys, "default", clean_gw])
+        if ok_sp:
+            existing_backup["added_ifscope_phys"] = True
+        else:
+            _run_root_cmd(["/sbin/route", "-n", "change", "-ifscope", clean_phys, "default", clean_gw])
+    if clean_vpn:
+        ok_sv, _ = _run_root_cmd(["/sbin/route", "-n", "add", "-ifscope", clean_vpn, "default", "-interface", clean_vpn])
+        if ok_sv:
+            existing_backup["added_ifscope_vpn"] = True
+        else:
+            _run_root_cmd(["/sbin/route", "-n", "change", "-ifscope", clean_vpn, "default", "-interface", clean_vpn])
+
+    # Ensure /32 endpoint bypass routes via physical gateway
+    added_eps = _sanitize_ipv4_cidrs(
+        existing_backup.get("added_phys_endpoints") if isinstance(existing_backup.get("added_phys_endpoints"), list) else [],
+        only_slash32=True,
+    )
+    if clean_gw:
+        for ep in ep_cidrs:
+            ip_str = ep.split("/", 1)[0]
+            ok_ep, _ = _run_root_cmd(["/sbin/route", "-n", "add", "-host", ip_str, clean_gw])
+            if ok_ep and ep not in added_eps:
+                added_eps.append(ep)
+
+    # Ensure internal VPN DNS routes point to external VPN utun
+    added_vpn_dns = _sanitize_ipv4_cidrs(
+        existing_backup.get("vpn_dns_prefixes") if isinstance(existing_backup.get("vpn_dns_prefixes"), list) else []
+    )
+    if clean_vpn:
+        for dpfx in vpn_dns_prefixes:
+            ok_d, _ = _run_root_cmd(["/sbin/route", "-n", "change", "-net", dpfx, "-interface", clean_vpn])
+            if not ok_d:
+                _run_root_cmd(["/sbin/route", "-n", "add", "-net", dpfx, "-interface", clean_vpn])
+            if dpfx not in added_vpn_dns:
+                added_vpn_dns.append(dpfx)
+
+    # Apply macOS DNS Shield on the active physical network service
+    dns_shield_applied = False
+    svc_name = str(existing_backup.get("dns_shield_service") or "").strip()
+    if not svc_name and clean_phys:
+        svc_name = get_network_service_for_device(clean_phys)
+
+    if smhnr_dns_shield and svc_name:
+        if "dns_shield_original_servers" not in existing_backup:
+            orig_servers = _get_service_dns_servers(svc_name)
+            # Never save our own virtual DNS as original
+            orig_servers = [s for s in orig_servers if s != clean_tun_dns]
+            existing_backup["dns_shield_service"] = svc_name
+            existing_backup["dns_shield_original_servers"] = orig_servers
+        dns_shield_applied = _set_service_dns_servers(svc_name, [clean_tun_dns])
+
+    existing_backup["external_vpn_name"] = clean_vpn
+    existing_backup["physical_adapter_name"] = clean_phys
+    existing_backup["physical_gateway"] = clean_gw
+    existing_backup["tun_name"] = clean_tun
+    existing_backup["added_phys_endpoints"] = added_eps
+    existing_backup["vpn_dns_prefixes"] = added_vpn_dns
+    existing_backup["dns_shield_active"] = dns_shield_applied
+
+    try:
+        bf.write_text(json.dumps(existing_backup, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Could not write macOS route/DNS backup: %s", exc)
+
+    flush_macos_dns_cache()
+
+    parts = [f"TUN {clean_tun} (ifscope + split-маршруты активны)"]
+    if clean_vpn:
+        dns_note = f", DNS-маршруты {', '.join(vpn_dns_prefixes)}" if vpn_dns_prefixes else ""
+        parts.append(f"перехват {clean_vpn}{dns_note}")
+    if smhnr_dns_shield and svc_name:
+        state_txt = "активен" if dns_shield_applied else "не применился"
+        parts.append(f"DNS-щит macOS ({svc_name} → {clean_tun_dns}: {state_txt})")
+    return True, "Маршруты macOS и защита от DNS-утечек активны: " + ", ".join(parts) + "."
+
+
+def restore_intercept_metrics(
+    fallback_vpn_name: str = "",
+    fallback_phys_name: str = "",
+    fallback_phys_gateway: str = "",
+) -> tuple[bool, str]:
+    """Restore macOS DNS servers and delete temporary CatAWG routes cleanly."""
+    if sys.platform != "darwin":
+        return True, ""
+
+    bf = _backup_file()
+    data: dict[str, object] = {}
+    if bf.exists():
+        try:
+            data = json.loads(bf.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    elif not fallback_vpn_name and not fallback_phys_name:
+        flush_macos_dns_cache()
+        return True, ""
+
+    if os.geteuid() != 0:
+        return True, ""
+
+    # 1. Restore macOS network service DNS servers first
+    svc = str(data.get("dns_shield_service") or "").strip()
+    orig_dns = data.get("dns_shield_original_servers")
+    if svc:
+        servers = [str(x) for x in orig_dns] if isinstance(orig_dns, list) else []
+        _set_service_dns_servers(svc, servers)
+
+    # 2. Remove temporary -ifscope routes added by CatAWG
+    clean_phys = _sanitize_iface(str(data.get("physical_adapter_name") or fallback_phys_name or ""))
+    clean_vpn = _sanitize_iface(str(data.get("external_vpn_name") or fallback_vpn_name or ""))
+    if clean_phys and data.get("added_ifscope_phys"):
+        _run_root_cmd(["/sbin/route", "-n", "delete", "-ifscope", clean_phys, "default"])
+    if clean_vpn and data.get("added_ifscope_vpn"):
+        _run_root_cmd(["/sbin/route", "-n", "delete", "-ifscope", clean_vpn, "default"])
+
+    # 3. Remove any leftover routes still pointing to our TUN
+    tun_name = _sanitize_iface(str(data.get("tun_name") or "utun19"))
+    for pfx in ("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"):
+        _run_root_cmd(["/sbin/route", "-n", "delete", "-net", pfx, "-interface", tun_name])
+
+    # 3. Remove CatAWG-added /32 physical endpoint routes
+    added_eps = _sanitize_ipv4_cidrs(
+        data.get("added_phys_endpoints") if isinstance(data.get("added_phys_endpoints"), list) else [],
+        only_slash32=True,
+    )
+    for ep in added_eps:
+        ip_str = ep.split("/", 1)[0]
+        _run_root_cmd(["/sbin/route", "-n", "delete", "-host", ip_str])
+
+    # 4. Remove CatAWG-added VPN internal DNS routes
+    vpn_dns_pfxs = _sanitize_ipv4_cidrs(
+        data.get("vpn_dns_prefixes") if isinstance(data.get("vpn_dns_prefixes"), list) else []
+    )
+    clean_vpn = _sanitize_iface(str(data.get("external_vpn_name") or fallback_vpn_name or ""))
+    if clean_vpn:
+        for dpfx in vpn_dns_pfxs:
+            _run_root_cmd(["/sbin/route", "-n", "delete", "-net", dpfx, "-interface", clean_vpn])
+
+    flush_macos_dns_cache()
+    bf.unlink(missing_ok=True)
+    return True, "Маршруты macOS и системный DNS восстановлены."
+
+
+def cleanup_stale_tun_routes(device_name: str = "utun19") -> tuple[bool, list[str]]:
+    """Remove any leftover macOS routes bound to our utun and restore DNS shield."""
+    messages: list[str] = []
+    if sys.platform != "darwin":
+        return True, messages
+
+    if os.geteuid() == 0:
+        remove_nrpt_dns_shield()
+        clean_dev = _sanitize_iface(device_name) or "utun19"
+        for pfx in ("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"):
+            _run_root_cmd(["/sbin/route", "-n", "delete", "-net", pfx, "-interface", clean_dev])
+        flush_macos_dns_cache()
+
+    if not is_tun_adapter_present(device_name):
+        messages.append(f"Адаптер {device_name} отсутствует — таблица маршрутизации macOS чиста.")
+        return True, messages
+
+    messages.append(f"Проверка маршрутов {device_name}: OK")
+    return True, messages
