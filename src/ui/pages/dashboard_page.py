@@ -441,6 +441,7 @@ class DashboardPage(QWidget):
 
         self._session_totals = QLabel("Сессия: ↓ 0 B  ↑ 0 B")
         self._session_totals.setObjectName("MutedLabel")
+        self._session_totals.hide()
 
         self._root.addWidget(self._net_card)
 
@@ -740,7 +741,6 @@ class DashboardPage(QWidget):
             phys_row.addWidget(self._nic_lbl)
             phys_row.addWidget(self._nic_combo, 1)
             phys_row.addWidget(self._refresh_btn)
-            phys_row.addWidget(self._session_totals)
             self._net_vbox.addLayout(phys_row)
         else:
             ext_top = FlowLayout(margin=0, h_spacing=8, v_spacing=6)
@@ -752,7 +752,6 @@ class DashboardPage(QWidget):
 
             phys_top = FlowLayout(margin=0, h_spacing=8, v_spacing=6)
             phys_top.addWidget(self._nic_lbl)
-            phys_top.addWidget(self._session_totals)
             self._net_vbox.addLayout(phys_top)
 
             phys_bot = QHBoxLayout()
@@ -1186,13 +1185,13 @@ class DashboardPage(QWidget):
         ru_pct = int(round((ru_tot / total_sum) * 100)) if total_sum > 0 else 0
         vpn_pct = int(round((vpn_tot / total_sum) * 100)) if total_sum > 0 else 0
 
-        self._ru_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(ru_tot)}")
+        self._ru_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(ru_tot)} • {ru_pct}%")
         self._ru_stat_bar.setValue(ru_pct)
         self._ru_stat_dlul.setText(
             f"↓ {format_traffic_mb_gb_tb(ru_rx)}  •  ↑ {format_traffic_mb_gb_tb(ru_tx)}"
         )
 
-        self._vpn_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(vpn_tot)}")
+        self._vpn_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(vpn_tot)} • {vpn_pct}%")
         self._vpn_stat_bar.setValue(vpn_pct)
         self._vpn_stat_dlul.setText(
             f"↓ {format_traffic_mb_gb_tb(vpn_rx)}  •  ↑ {format_traffic_mb_gb_tb(vpn_tx)}"

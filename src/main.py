@@ -82,7 +82,10 @@ def main() -> int:
     base_family = "SF Pro Text" if sys.platform == "darwin" else "Segoe UI"
     app_font = QFont(base_family, 10)
     app_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-    app_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    if sys.platform == "darwin":
+        app_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    else:
+        app_font.setHintingPreference(QFont.HintingPreference.PreferDefaultHinting)
     app.setFont(app_font)
     app.setApplicationName("CatAWG")
     app.setOrganizationName("CatAWG")

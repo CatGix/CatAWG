@@ -294,7 +294,7 @@ class AppConfig:
     intercept_external_vpn: bool = True
     external_vpn_adapter: str = "AUTO"
     auto_intercept_on_connect: bool = False
-    direct_dns_mode: str = "google_cloudflare"  # google_cloudflare | system_physical
+    direct_dns_mode: str = "google_cloudflare"  # yandex_dns | google_cloudflare
     api_port: int = 9090
     mixed_port: int = 7897
     tun_mtu: int = 1500

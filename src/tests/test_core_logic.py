@@ -570,6 +570,34 @@ class TestCatAWGThreeModes(unittest.TestCase):
             self.assertEqual(store.get_totals("1h"), (0, 0, 0, 0))
             self.assertEqual(store.get_totals("1m"), (100, 50, 300, 150))
 
+    def test_mode_3_yandex_and_cloudflare_dns(self) -> None:
+        """Mode 3 supports Yandex DNS (77.88.8.8/77.88.8.1) and DoH Cloudflare & Google (1.1.1.1/8.8.8.8) without Amnezia."""
+        cfg_ya = AppConfig(routing_mode=RoutingMode.ALL_DIRECT, direct_dns_mode="yandex_dns")
+        res_ya = generate_mihomo_config(
+            app_config=cfg_ya,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+        )
+        parsed_ya = yaml.safe_load(res_ya.yaml_text)
+        self.assertEqual(
+            parsed_ya["dns"]["nameserver"],
+            [f"77.88.8.8#{DIRECT_PHYSICAL_PROXY_NAME}", f"77.88.8.1#{DIRECT_PHYSICAL_PROXY_NAME}"],
+        )
+
+        cfg_cf = AppConfig(routing_mode=RoutingMode.ALL_DIRECT, direct_dns_mode="google_cloudflare")
+        res_cf = generate_mihomo_config(
+            app_config=cfg_cf,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+        )
+        parsed_cf = yaml.safe_load(res_cf.yaml_text)
+        self.assertEqual(
+            parsed_cf["dns"]["nameserver"],
+            [f"{u}#{DIRECT_PHYSICAL_PROXY_NAME}" for u in GOOGLE_CLOUDFLARE_DOH],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

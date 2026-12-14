@@ -324,12 +324,16 @@ class RoutingPage(QWidget):
         self._dns_combo = QComboBox()
         self._dns_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self._dns_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._dns_combo.addItem("Яндекс DNS (77.88.8.8 / 77.88.8.1 — быстрый для RU)", "yandex_dns")
         self._dns_combo.addItem("DoH Cloudflare & Google (1.1.1.1 / 8.8.8.8 — защита от подмены)", "google_cloudflare")
-        self._dns_combo.addItem("Системный DNS физического адаптера / роутера", "system_physical")
+        matched_dns = False
         for i in range(self._dns_combo.count()):
             if self._dns_combo.itemData(i) == config.direct_dns_mode:
                 self._dns_combo.setCurrentIndex(i)
+                matched_dns = True
                 break
+        if not matched_dns:
+            self._dns_combo.setCurrentIndex(1)
         self._dns_combo.currentIndexChanged.connect(self._on_dns_changed)
         dns_row.addWidget(self._dns_combo)
         m_layout.addWidget(dns_card)
@@ -1109,15 +1113,15 @@ class RoutingPage(QWidget):
         self._dns_combo.blockSignals(True)
         self._dns_combo.setItemText(
             0,
-            "DoH Cloudflare & Google (1.1.1.1 / 8.8.8.8 — anti-spoofing)"
+            "Yandex DNS (77.88.8.8 / 77.88.8.1 — fast for RU)"
             if en else
-            "DoH Cloudflare & Google (1.1.1.1 / 8.8.8.8 — защита от подмены)",
+            "Яндекс DNS (77.88.8.8 / 77.88.8.1 — быстрый для RU)",
         )
         self._dns_combo.setItemText(
             1,
-            "System DNS of physical adapter / router"
+            "DoH Cloudflare & Google (1.1.1.1 / 8.8.8.8 — anti-spoofing)"
             if en else
-            "Системный DNS физического адаптера / роутера",
+            "DoH Cloudflare & Google (1.1.1.1 / 8.8.8.8 — защита от подмены)",
         )
         self._dns_combo.blockSignals(False)
         self._dns_combo.updateGeometry()

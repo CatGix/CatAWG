@@ -39,6 +39,10 @@ GOOGLE_CLOUDFLARE_PLAIN = [
     "1.1.1.1",
     "8.8.8.8",
 ]
+YANDEX_DNS_SERVERS = [
+    "77.88.8.8",
+    "77.88.8.1",
+]
 
 # Minimal safe LAN subnets for TUN route-exclude-address
 TUN_SAFE_LAN_EXCLUDES = [
@@ -350,9 +354,8 @@ def generate_mihomo_config(
         }
     else:
         # Mode 3 (All Direct), user disabled 100% Amnezia DNS lock, or waiting for AmneziaVPN
-        if app_config.direct_dns_mode == "system_physical" and physical_dns:
-            clean_phys_dns = [d for d in physical_dns if d not in ("1.1.1.1", "8.8.8.8", tun_virtual_dns_ip)]
-            fallback_ns = [f"{d}#{direct_target}" for d in clean_phys_dns] if clean_phys_dns else direct_doh_ns
+        if app_config.direct_dns_mode == "yandex_dns":
+            fallback_ns = [f"77.88.8.8#{direct_target}", f"77.88.8.1#{direct_target}"]
         else:
             fallback_ns = direct_doh_ns
 
