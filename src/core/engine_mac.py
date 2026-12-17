@@ -154,15 +154,17 @@ class GatewayEngine:
                 pass
 
     def find_mihomo_binary(self) -> Optional[Path]:
-        """Locate the macOS arm64 mihomo binary in application or privileged directories."""
+        """Locate the macOS arm64 mihomo binary in trusted application or root-owned directories."""
         bin_name = "mihomo"
         candidates = [
-            get_privileged_bin_dir() / bin_name,
+            Path("/Library/Application Support/CatAWG/bin") / bin_name,
             get_executable_dir() / "assets" / "bin" / bin_name,
             get_project_root() / "assets" / "bin" / bin_name,
             get_executable_dir() / bin_name,
             get_project_root() / bin_name,
         ]
+        if not getattr(sys, "frozen", False):
+            candidates.insert(0, get_privileged_bin_dir() / bin_name)
         for path in candidates:
             if path.is_file():
                 return path
