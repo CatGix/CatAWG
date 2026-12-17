@@ -27,8 +27,8 @@ jobs:
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CatAWG-1.03-Windows-x64
-          path: "src/dist/CatAWG_Setup.exe"
+          name: CatAWG_1.03_Windows_x64
+          path: "src/dist/CatAWG_1.03_Windows_x64.exe"
 
   build-macos:
     runs-on: macos-15
@@ -82,5 +82,5 @@ jobs:
       - name: Upload macOS Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CatAWG-1.03-macOS-arm64
-          path: "src/dist/CatAWG-*.pkg"
+          name: CatAWG_1.03_macOS_arm64
+          path: "src/dist/CatAWG_*.pkg"
