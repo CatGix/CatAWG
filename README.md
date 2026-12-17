@@ -2,6 +2,9 @@
 
 <img width="600" alt="CatAWG" src="https://github.com/user-attachments/assets/7e52daf9-9b85-4db5-857b-b67f742b3ccb" />
 
+<img width="600" height="600" alt="image" src="https://github.com/user-attachments/assets/df3c58a0-10e5-4cd1-b628-913aa32dcd5c" />
+
+
 **Важно: Данная программа не имеет отношения к команде и разработчикам AmneziaVPN.**
 
 **Принцип работы:**
@@ -20,3 +23,5 @@
 
 **Установка:**
 1. Скачать [релизы CatAWG на GitHub](https://github.com/olegek123/CatAWG/releases)
+2. Установить, у программы нету сертификата, программа будет устанавливаться как от неизвестного разработчика.
+3. 
