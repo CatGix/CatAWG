@@ -177,14 +177,17 @@ class TestCatAWGThreeModes(unittest.TestCase):
             StreamType.DIRECT,
         )
 
-        # Mode 2: all VPN (even sberbank.ru -> VPN, but AmneziaVPN.exe still Anti-Loop DIRECT)
+        # Mode 2: all VPN (even sberbank.ru -> VPN, but AmneziaVPN still Anti-Loop DIRECT)
+        import sys
+
         cfg2 = AppConfig(routing_mode=RoutingMode.ALL_VPN)
         self.assertEqual(
             test_route("online.sberbank.ru", cfg2, "Ethernet 3", True, "AmneziaVPN").target_stream,
             StreamType.TUNNEL_1,
         )
+        amnezia_proc = "AmneziaVPN" if sys.platform == "darwin" else "AmneziaVPN.exe"
         self.assertEqual(
-            test_route("AmneziaVPN.exe", cfg2, "Ethernet 3", True, "AmneziaVPN").target_stream,
+            test_route(amnezia_proc, cfg2, "Ethernet 3", True, "AmneziaVPN").target_stream,
             StreamType.DIRECT,
         )
 
