@@ -39,8 +39,11 @@
 <img align="left" width="600" height="600" alt="CatAWG — Новый список маршрутизации" src="https://github.com/user-attachments/assets/df3c58a0-10e5-4cd1-b628-913aa32dcd5c" />
 
 ### Инструкция для маршрутизации:
+
+<img align="left" width="600" height="600" alt="CatAWG — Новый список маршрутизации" src="https://github.com/user-attachments/assets/df3c58a0-10e5-4cd1-b628-913aa32dcd5c" />
+
 1. Создать список.
 2. Добавить домен или подсеть.
 3. Выбрать, через какой путь пойдут маршруты из списка.
 
-<br clear="left"/>
+
