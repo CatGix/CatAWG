@@ -7,6 +7,7 @@
   <img width="45%" alt="CatAWG 2" src="https://github.com/user-attachments/assets/df3c58a0-10e5-4cd1-b628-913aa32dcd5c" />
 </p>
 
+> [!CAUTION]
 > **Важно:** данная программа не имеет отношения к команде и разработчикам AmneziaVPN и mihomo.
 
 ### Принцип работы
