@@ -36,7 +36,7 @@
 4. Открыть CatAWG, выбрать нужный режим работы и нажать на котика.
 
 
-<img align="left" width="600" height="600" alt="CatAWG — Новый список маршрутизации" src="https://github.com/user-attachments/assets/df3c58a0-10e5-4cd1-b628-913aa32dcd5c" />
+
 
 ### Инструкция для маршрутизации:
 
