@@ -107,18 +107,21 @@ if (-not $iscc) {
     throw "Не удалось найти ISCC.exe (Inno Setup 6). Установите Inno Setup 6 вручную: https://jrsoftware.org/isdl.php"
 }
 
-Write-Host "`n[Сборка] Компиляция установочника CatAWG_Setup.exe..." -ForegroundColor Green
+Write-Host "`n[Сборка] Компиляция установочника..." -ForegroundColor Green
 & $iscc "/DSourceDistDir=$distDir\CatAWG" (Join-Path $ProjectRoot "build\installer.iss")
 if ($LASTEXITCODE -ne 0) {
     throw "Ошибка компиляции Inno Setup!"
 }
 
-$setupExe = Join-Path $ProjectRoot "dist\CatAWG_Setup.exe"
-if (-not (Test-Path $setupExe)) {
-    throw "Файл $setupExe не был создан."
+$setupItem = Get-ChildItem -Path (Join-Path $ProjectRoot "dist") -Filter "CatAWG*.exe" -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+if (-not $setupItem) {
+    throw "Установочник CatAWG*.exe не был создан в $(Join-Path $ProjectRoot 'dist')."
 }
+$setupExe = $setupItem.FullName
 
-$sizeMb = [math]::Round((Get-Item $setupExe).Length / 1MB, 1)
+$sizeMb = [math]::Round($setupItem.Length / 1MB, 1)
 Write-Host "`n===============================================" -ForegroundColor Green
 Write-Host "  УСТАНОВОЧНИК ГОТОВ: $setupExe ($sizeMb МБ)" -ForegroundColor Green
 Write-Host "===============================================" -ForegroundColor Green
