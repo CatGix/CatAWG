@@ -9,9 +9,11 @@
 - 🔓 **Open-source** — полностью открытый исходный код.
 
 <p align="center">
-  <img width="45%" alt="CatAWG" src="https://github.com/user-attachments/assets/7e52daf9-9b85-4db5-857b-b67f742b3ccb" />
-  <img width="45%" alt="CatAWG 2" src="https://github.com/user-attachments/assets/df3c58a0-10e5-4cd1-b628-913aa32dcd5c" />
+  <img width="45%" alt="CatAWG" src="https://github.com/user-attachments/assets/f85714b0-f8e2-4389-a694-27e235f2af2a" />
+  <img width="45%" alt="CatAWG 2" src="https://github.com/user-attachments/assets/56329e81-8127-4e4a-88ac-69965149db8c" />
 </p>
+
+
 
 > [!CAUTION]
 > **Важно:** данная программа не имеет отношения к команде и разработчикам AmneziaVPN и mihomo.
