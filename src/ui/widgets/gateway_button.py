@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -13,6 +13,7 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
     QRadialGradient,
 )
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWi
 
 from config_builder.models import RoutingMode
 from core.engine import GatewayState
-from ui.theme import ThemePalette
+from ui.theme import ThemePalette, paint_paw_emblem
 from utils.i18n import get_language, tr
 
 
@@ -80,6 +81,11 @@ class CatGatewayCircleButton(QWidget):
         self._hovered = False
         self._pressed = False
         self._time = 0.0
+        self._win_filter_installed = False
+        self._bg_cache_key: Optional[tuple] = None
+        self._bg_cache_pm: Optional[QPixmap] = None
+        self._status_font = QFont("SF Pro Text", 10, QFont.Weight.Bold)
+        self._lbl_font = QFont("Segoe UI Variable Text", 8, QFont.Weight.Bold)
 
         self.setFixedSize(228, 228)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -87,11 +93,29 @@ class CatGatewayCircleButton(QWidget):
         self.setToolTip("CatAWG")
 
         self._timer = QTimer(self)
-        self._timer.setInterval(30)  # ~33 FPS when active/hovered; 0 FPS when stopped & idle
+        self._timer.setInterval(50)  # 20 FPS when active & focused; 0 FPS when inactive/minimized/stopped
         self._timer.timeout.connect(self._on_tick)
 
+    def _ensure_window_filter(self) -> None:
+        if not self._win_filter_installed:
+            win = self.window()
+            if win is not None and win is not self:
+                win.installEventFilter(self)
+                self._win_filter_installed = True
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.window() and event.type() in (
+            QEvent.Type.WindowActivate,
+            QEvent.Type.WindowDeactivate,
+            QEvent.Type.WindowStateChange,
+        ):
+            self._sync_timer()
+        return super().eventFilter(watched, event)
+
     def _sync_timer(self) -> None:
-        should_animate = self.isVisible() and not self.window().isMinimized() and (
+        win = self.window()
+        win_active = bool(win is not None and win.isActiveWindow() and not win.isMinimized())
+        should_animate = self.isVisible() and win_active and (
             self._state in (GatewayState.RUNNING, GatewayState.STARTING, GatewayState.STOPPING)
             or self._hovered
             or self._pressed
@@ -105,6 +129,7 @@ class CatGatewayCircleButton(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._ensure_window_filter()
         self._sync_timer()
 
     def hideEvent(self, event) -> None:
@@ -113,6 +138,8 @@ class CatGatewayCircleButton(QWidget):
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
+        self._bg_cache_key = None
+        self._bg_cache_pm = None
         self.update()
 
     def set_state(self, state: GatewayState) -> None:
@@ -126,13 +153,15 @@ class CatGatewayCircleButton(QWidget):
 
     def set_routing_mode(self, mode: RoutingMode) -> None:
         self._routing_mode = mode
+        self._bg_cache_key = None
         self.update()
 
     def _on_tick(self) -> None:
-        if not self.isVisible() or self.window().isMinimized():
+        win = self.window()
+        if not self.isVisible() or (win is not None and (win.isMinimized() or not win.isActiveWindow())):
             self._timer.stop()
             return
-        self._time += 0.03
+        self._time += 0.05
         self.update()
 
     def enterEvent(self, event) -> None:
@@ -219,27 +248,28 @@ class CatGatewayCircleButton(QWidget):
     # Vector Painting
     # ------------------------------------------------------------------
 
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    def _get_static_backdrop(
+        self,
+        cx: float,
+        cy: float,
+        radius: float,
+        is_running: bool,
+        is_dark: bool,
+    ) -> QPixmap:
+        """Render and cache the static inner disc, radial auras, stream tubes, and RU/VPN labels."""
+        dpr = max(1.0, self.devicePixelRatioF())
+        key = (self.width(), self.height(), round(dpr, 2), radius, is_running, is_dark, self._hovered, self._routing_mode)
+        if self._bg_cache_pm is not None and self._bg_cache_key == key:
+            return self._bg_cache_pm
 
-        w = float(self.width())
-        h = float(self.height())
-        cx = w / 2.0
-        cy = h / 2.0
-        radius = 85.0 if not self._pressed else 82.5
+        pm = QPixmap(int(round(self.width() * dpr)), int(round(self.height() * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
 
-        t = self._time
-        is_running = self._state == GatewayState.RUNNING
-        is_busy = self._state in (GatewayState.STARTING, GatewayState.STOPPING)
-        is_error = self._state == GatewayState.ERROR
-        is_dark = self._palette.name == "dark"
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        # 1. Multi-layer soft luminous halo (Amnezia circular glow)
-        self._draw_glow_ring(painter, cx, cy, radius, t, is_running, is_busy, is_error, is_dark)
-
-        # 2. Inner obsidian circle + glass top sheen
         circle_path = QPainterPath()
         circle_path.addEllipse(QPointF(cx, cy), radius - 1.5, radius - 1.5)
 
@@ -263,41 +293,107 @@ class CatGatewayCircleButton(QWidget):
                 bg_grad.setColorAt(0.60, QColor("#FBF5EE"))
                 bg_grad.setColorAt(1.0, QColor("#F1E3D3"))
 
-        painter.fillPath(circle_path, bg_grad)
+        p.fillPath(circle_path, bg_grad)
+        p.setClipPath(circle_path)
 
-        # Clip everything inside the circle
-        painter.save()
-        painter.setClipPath(circle_path)
-
-        # Subtle inner edge specular reflection at top
+        full_rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
         top_sheen = QRadialGradient(QPointF(cx, cy - radius * 0.88), radius * 0.78)
         top_sheen.setColorAt(0.0, QColor(255, 255, 255, 38 if self._hovered else 24))
         top_sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.fillRect(QRectF(cx - radius, cy - radius, radius * 2, radius * 2), top_sheen)
+        p.fillRect(full_rect, top_sheen)
 
-        # Subtle 3-direction inner rim auras: Left (RU emerald), Right (VPN amber), Bottom (Main sky-blue)
         left_aura = QRadialGradient(QPointF(cx - radius * 0.9, cy + 8), radius * 0.62)
         left_aura.setColorAt(0.0, QColor(52, 211, 153, 46 if is_running else 20))
         left_aura.setColorAt(1.0, QColor(52, 211, 153, 0))
-        painter.fillRect(QRectF(cx - radius, cy - radius, radius * 2, radius * 2), left_aura)
+        p.fillRect(full_rect, left_aura)
 
         right_aura = QRadialGradient(QPointF(cx + radius * 0.9, cy + 8), radius * 0.62)
         right_aura.setColorAt(0.0, QColor(255, 159, 67, 52 if is_running else 22))
         right_aura.setColorAt(1.0, QColor(255, 159, 67, 0))
-        painter.fillRect(QRectF(cx - radius, cy - radius, radius * 2, radius * 2), right_aura)
+        p.fillRect(full_rect, right_aura)
 
         bottom_aura = QRadialGradient(QPointF(cx, cy + radius * 0.92), radius * 0.65)
         bottom_aura.setColorAt(0.0, QColor(56, 189, 248, 52 if is_running else 24))
         bottom_aura.setColorAt(1.0, QColor(56, 189, 248, 0))
-        painter.fillRect(QRectF(cx - radius, cy - radius, radius * 2, radius * 2), bottom_aura)
+        p.fillRect(full_rect, bottom_aura)
+
+        # Static glowing stream tubes & cores
+        main_curve, ru_curve, vpn_curve = self._stream_curves(cx, cy, radius)
+        main_path = self._path_from_curve(main_curve)
+        ru_path = self._path_from_curve(ru_curve)
+        vpn_path = self._path_from_curve(vpn_curve)
+
+        ru_active = is_running and self._routing_mode != RoutingMode.ALL_VPN
+        vpn_active = is_running and self._routing_mode != RoutingMode.ALL_DIRECT
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(56, 189, 248, 92 if is_running else 40), 9.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(main_path)
+        p.setPen(QPen(QColor(52, 211, 153, 88 if ru_active else 28), 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(ru_path)
+        p.setPen(QPen(QColor(255, 159, 67, 94 if vpn_active else 28), 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(vpn_path)
+
+        p.setPen(QPen(QColor(186, 230, 253, 225 if is_running else 112), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(main_path)
+        p.setPen(QPen(QColor(110, 231, 183, 218 if ru_active else 82), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(ru_path)
+        p.setPen(QPen(QColor(253, 186, 116, 225 if vpn_active else 84), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(vpn_path)
+
+        p.setFont(self._lbl_font)
+        if is_dark:
+            p.setPen(QColor(110, 231, 183, 225 if ru_active else 115))
+        else:
+            p.setPen(QColor(5, 150, 105, 235 if ru_active else 175))
+        p.drawText(QRectF(cx - 75, cy + 16, 30, 14), Qt.AlignmentFlag.AlignCenter, "RU")
+        if is_dark:
+            p.setPen(QColor(253, 186, 116, 230 if vpn_active else 115))
+        else:
+            p.setPen(QColor(234, 88, 12, 235 if vpn_active else 175))
+        p.drawText(QRectF(cx + 45, cy + 16, 32, 14), Qt.AlignmentFlag.AlignCenter, "VPN")
+
+        p.end()
+        self._bg_cache_key = key
+        self._bg_cache_pm = pm
+        return pm
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        cx = w / 2.0
+        cy = h / 2.0
+        radius = 85.0 if not self._pressed else 82.5
+
+        t = self._time
+        is_running = self._state == GatewayState.RUNNING
+        is_busy = self._state in (GatewayState.STARTING, GatewayState.STOPPING)
+        is_error = self._state == GatewayState.ERROR
+        is_dark = self._palette.name == "dark"
+
+        # 1. Multi-layer soft luminous halo (Amnezia circular glow)
+        self._draw_glow_ring(painter, cx, cy, radius, t, is_running, is_busy, is_error, is_dark)
+
+        # 2. Cached static backdrop (inner disc, radial auras, stream tubes & labels)
+        painter.drawPixmap(0, 0, self._get_static_backdrop(cx, cy, radius, is_running, is_dark))
+
+        # Clip animated foreground inside circle
+        circle_path = QPainterPath()
+        circle_path.addEllipse(QPointF(cx, cy), radius - 1.5, radius - 1.5)
+        painter.save()
+        painter.setClipPath(circle_path)
 
         # 3. Compute 3-stream packet distribution state (Main -> Cat -> RU / VPN)
         pkt_info = self._compute_packet_state(cx, cy, radius, t, is_running, is_busy)
 
-        # 4. Draw all 3 glowing traffic streams (Bottom Main -> Left RU & Right VPN)
+        # 4. Draw animated micro-pulses & nexus on top of cached stream tubes
         self._draw_streams(painter, cx, cy, radius, t, is_running, pkt_info)
 
-        # 5. Draw the animated ginger tabby cat wearing a cap with the anti-war symbol
+        # 5. Draw the animated cat wearing a cap with the paw emblem
         self._draw_ginger_cat(painter, cx, cy, t, is_running, is_busy, pkt_info)
 
         # 6. Draw incoming/carried packets, sparkle trails & cat's front paws directing them
@@ -427,42 +523,8 @@ class CatGatewayCircleButton(QWidget):
         pkt_info: dict[str, object],
     ) -> None:
         main_curve, ru_curve, vpn_curve = self._stream_curves(cx, cy, radius)
-        main_path = self._path_from_curve(main_curve)
-        ru_path = self._path_from_curve(ru_curve)
-        vpn_path = self._path_from_curve(vpn_curve)
-
         ru_active = is_running and self._routing_mode != RoutingMode.ALL_VPN
         vpn_active = is_running and self._routing_mode != RoutingMode.ALL_DIRECT
-
-        # 1. Main incoming stream (Sky Blue / Pearl Cyan — flows UP into the cat)
-        main_glow = QColor(56, 189, 248, 92 if is_running else 40)
-        main_core = QColor(186, 230, 253, 225 if is_running else 112)
-
-        # 2. Left RU stream (Emerald — flows LEFT from cat)
-        em_glow = QColor(52, 211, 153, 88 if ru_active else 28)
-        em_core = QColor(110, 231, 183, 218 if ru_active else 82)
-
-        # 3. Right VPN stream (Warm Amber — flows RIGHT from cat)
-        am_glow = QColor(255, 159, 67, 94 if vpn_active else 28)
-        am_core = QColor(253, 186, 116, 225 if vpn_active else 84)
-
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        # Draw outer soft glow tubes
-        painter.setPen(QPen(main_glow, 9.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(main_path)
-        painter.setPen(QPen(em_glow, 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(ru_path)
-        painter.setPen(QPen(am_glow, 9.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(vpn_path)
-
-        # Draw crisp bright inner cores
-        painter.setPen(QPen(main_core, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(main_path)
-        painter.setPen(QPen(em_core, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(ru_path)
-        painter.setPen(QPen(am_core, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(vpn_path)
 
         # Subtle rising direction chevron pulses along the visible main stream segment (above status pill)
         chevron_speed = 0.95 if is_running else 0.28
@@ -488,7 +550,6 @@ class CatGatewayCircleButton(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         for i in range(4):
             u = (t * speed + i / 4.0) % 1.0
-            # Main incoming stream: bottom -> hub
             pt_m = _cubic_bezier_point(*main_curve, u)
             a_m = int(math.sin(u * math.pi) * (240 if is_running else 115))
             painter.setBrush(QColor(224, 242, 254, a_m))
@@ -497,14 +558,12 @@ class CatGatewayCircleButton(QWidget):
 
         for i in range(3):
             u = (t * speed + i / 3.0) % 1.0
-            # Left RU stream: hub -> left edge
             pt_l = _cubic_bezier_point(*ru_curve, u)
             a_l = int(math.sin(u * math.pi) * (235 if ru_active else 90))
             painter.setBrush(QColor(167, 243, 208, a_l))
             r_l = 2.3 if ru_active else 1.6
             painter.drawEllipse(pt_l, r_l, r_l)
 
-            # Right VPN stream: hub -> right edge
             pt_r = _cubic_bezier_point(*vpn_curve, u)
             a_r = int(math.sin(u * math.pi) * (235 if vpn_active else 90))
             painter.setBrush(QColor(254, 215, 170, a_r))
@@ -523,21 +582,6 @@ class CatGatewayCircleButton(QWidget):
         hub_core = QColor(240, 249, 255, 225 if is_running else 135)
         painter.setBrush(hub_core)
         painter.drawEllipse(hub_pt, 3.2, 2.5)
-
-        # Crisp micro stream labels ("RU" on left, "VPN" on right)
-        is_dark = self._palette.name == "dark"
-        lbl_font = QFont("Segoe UI Variable Text", 8, QFont.Weight.Bold)
-        painter.setFont(lbl_font)
-        if is_dark:
-            painter.setPen(QColor(110, 231, 183, 225 if ru_active else 115))
-        else:
-            painter.setPen(QColor(5, 150, 105, 235 if ru_active else 175))
-        painter.drawText(QRectF(cx - 75, cy + 16, 30, 14), Qt.AlignmentFlag.AlignCenter, "RU")
-        if is_dark:
-            painter.setPen(QColor(253, 186, 116, 230 if vpn_active else 115))
-        else:
-            painter.setPen(QColor(234, 88, 12, 235 if vpn_active else 175))
-        painter.drawText(QRectF(cx + 45, cy + 16, 32, 14), Qt.AlignmentFlag.AlignCenter, "VPN")
 
     def _compute_packet_state(
         self,
@@ -942,8 +986,6 @@ class CatGatewayCircleButton(QWidget):
         painter.drawEllipse(QPointF(pcx, pcy), pr + 1.15, pr + 1.15)
 
         # Crisp white cat paw print emblem centered on the front crown panel
-        from ui.theme import paint_paw_emblem
-
         paint_paw_emblem(painter, QPointF(pcx, pcy), pr * 0.92)
 
     def _draw_mini_packet(
@@ -1082,7 +1124,6 @@ class CatGatewayCircleButton(QWidget):
         is_busy: bool,
         is_error: bool,
     ) -> None:
-        from utils.i18n import get_language
         en = get_language() == "en"
         if is_running:
             if en:
@@ -1103,8 +1144,7 @@ class CatGatewayCircleButton(QWidget):
             text = "Connect" if en else "Подключиться"
             color = QColor("#FFFFFF")
 
-        font = QFont("SF Pro Text", 10, QFont.Weight.Bold)
-        painter.setFont(font)
+        painter.setFont(self._status_font)
 
         # Subtle dark glass capsule behind text so the bottom main stream stays visible above & below it
         fm = painter.fontMetrics()

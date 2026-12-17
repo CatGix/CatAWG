@@ -193,6 +193,8 @@ class MainWindow(QMainWindow):
         self._shutdown_done = False
         self._tray_notified = False
         self._user_stopped_manually = False
+        self._reload_pending = False
+        self._last_snapshot: Optional[StreamTrafficSnapshot] = None
         self._detected_external_vpn: Optional[NetworkAdapterInfo] = None
         self._cached_env: dict[str, object] = {}
 
@@ -368,6 +370,7 @@ class MainWindow(QMainWindow):
         self._routing_page.config_changed.connect(self._on_config_changed)
         self._routing_page.yaml_tab_opened.connect(self._refresh_routing_yaml_tab)
         self._diagnostics_page.preview_config_requested.connect(self._show_config_preview)
+        self._diagnostics_page.log_recording_toggled.connect(self._on_log_recording_toggled)
 
         self._switch_page(0)
         self._apply_sidebar_layout(force=True)
@@ -383,7 +386,7 @@ class MainWindow(QMainWindow):
     def _start_external_vpn_watcher(self) -> None:
         self._vpn_watcher = ExternalVpnWatcher(
             preferred_name=self._config.external_vpn_adapter,
-            interval_ms=1500,
+            interval_ms=3500,
             parent=self,
         )
         self._vpn_watcher.external_vpn_changed.connect(self._on_external_vpn_state_changed)
@@ -454,6 +457,10 @@ class MainWindow(QMainWindow):
             btn.setProperty("active", idx == index)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        if index == 0:
+            if self._last_snapshot is not None and self._engine.state == GatewayState.RUNNING:
+                self._dashboard_page.update_telemetry(self._last_snapshot)
+            self._refresh_traffic_stats_ui()
 
     def _build_nav_spec(self) -> list[tuple[str, str, str]]:
         return [
@@ -524,9 +531,12 @@ class MainWindow(QMainWindow):
         """Refresh adapter & environment info in a background QThread so GUI NEVER freezes."""
         if self._env_worker is not None and self._env_worker.isRunning():
             return
-        self._env_worker = EnvRefreshWorker(self._engine, self._config, force_refresh=force_refresh, parent=self)
-        self._env_worker.env_ready.connect(self._apply_environment_snapshot)
-        self._env_worker.start()
+        worker = EnvRefreshWorker(self._engine, self._config, force_refresh=force_refresh, parent=self)
+        worker.env_ready.connect(self._apply_environment_snapshot)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_env_worker", None))
+        self._env_worker = worker
+        worker.start()
 
     def _apply_environment_snapshot(self, env: dict[str, object]) -> None:
         self._cached_env = env
@@ -612,15 +622,18 @@ class MainWindow(QMainWindow):
             "INFO",
             f"Запущено обновление GeoIP/GeoSite ({self._config.geoip_url})...",
         )
-        self._geo_worker = GeodataUpdateWorker(
+        worker = GeodataUpdateWorker(
             geoip_url=self._config.geoip_url,
             geosite_url=self._config.geosite_url,
             home_dir=self._engine.home_dir,
             parent=self,
         )
-        self._geo_worker.progress.connect(lambda msg: self._dashboard_page.set_geodata_status(msg, busy=True))
-        self._geo_worker.finished_update.connect(self._on_geodata_update_finished)
-        self._geo_worker.start()
+        worker.progress.connect(lambda msg: self._dashboard_page.set_geodata_status(msg, busy=True))
+        worker.finished_update.connect(self._on_geodata_update_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_geo_worker", None))
+        self._geo_worker = worker
+        worker.start()
 
     def _on_geodata_update_finished(self, ok: bool, message: str) -> None:
         self._diagnostics_page.append_log("INFO" if ok else "ERROR", message)
@@ -638,14 +651,15 @@ class MainWindow(QMainWindow):
         if self._core_check_worker is not None and self._core_check_worker.isRunning():
             return
         local_ver = str(self._cached_env.get("core_version") or "")
-        if not local_ver or local_ver == "unknown":
-            local_ver, _ = self._engine.get_local_mihomo_version()
-        if not local_ver or local_ver == "unknown":
+        if not local_ver or local_ver in ("unknown", "—", "Не найден", "Неизвестно"):
             return
         self._core_check_is_auto = True
-        self._core_check_worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
-        self._core_check_worker.finished_check.connect(self._on_core_check_finished)
-        self._core_check_worker.start()
+        worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
+        worker.finished_check.connect(self._on_core_check_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_core_check_worker", None))
+        self._core_check_worker = worker
+        worker.start()
 
     def _on_check_core_requested(self) -> None:
         if self._core_check_worker is not None and self._core_check_worker.isRunning():
@@ -653,9 +667,12 @@ class MainWindow(QMainWindow):
         self._core_check_is_auto = False
         local_ver = str(self._cached_env.get("core_version") or "unknown")
         self._dashboard_page.set_core_status("Проверка последнего релиза Mihomo на GitHub...", busy=True)
-        self._core_check_worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
-        self._core_check_worker.finished_check.connect(self._on_core_check_finished)
-        self._core_check_worker.start()
+        worker = CoreCheckWorker(local_version=local_ver, check_github=True, parent=self)
+        worker.finished_check.connect(self._on_core_check_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_core_check_worker", None))
+        self._core_check_worker = worker
+        worker.start()
 
     def _on_core_check_finished(self, ok: bool, local_ver: str, latest_ver: str, message: str) -> None:
         is_auto = self._core_check_is_auto
@@ -692,10 +709,13 @@ class MainWindow(QMainWindow):
             return
         self._dashboard_page.set_core_status("Загрузка последнего релиза ядра Mihomo с GitHub...", busy=True)
         self._diagnostics_page.append_log("INFO", "Начата загрузка обновления ядра Mihomo с GitHub...")
-        self._core_dl_worker = CoreDownloadWorker(parent=self)
-        self._core_dl_worker.progress.connect(lambda msg: self._dashboard_page.set_core_status(msg, busy=True))
-        self._core_dl_worker.ready_to_install.connect(self._on_core_download_ready)
-        self._core_dl_worker.start()
+        worker = CoreDownloadWorker(parent=self)
+        worker.progress.connect(lambda msg: self._dashboard_page.set_core_status(msg, busy=True))
+        worker.ready_to_install.connect(self._on_core_download_ready)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_core_dl_worker", None))
+        self._core_dl_worker = worker
+        worker.start()
 
     def _on_core_download_ready(self, ok: bool, tag: str, staged_path: str, message: str) -> None:
         if not ok or not staged_path:
@@ -719,11 +739,14 @@ class MainWindow(QMainWindow):
         if self._core_install_worker is not None and self._core_install_worker.isRunning():
             return
         self._dashboard_page.set_core_status(f"Установка Mihomo {tag}...", busy=True)
-        self._core_install_worker = CoreInstallWorker(
+        worker = CoreInstallWorker(
             self._engine, tag=tag, staged_exe=staged_exe, restart_after=restart_after, parent=self
         )
-        self._core_install_worker.finished_install.connect(self._on_core_install_finished)
-        self._core_install_worker.start()
+        worker.finished_install.connect(self._on_core_install_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_core_install_worker", None))
+        self._core_install_worker = worker
+        worker.start()
 
     def _on_core_install_finished(
         self, ok: bool, tag: str, ver: str, path_or_err: str, restart_after: bool
@@ -814,29 +837,42 @@ class MainWindow(QMainWindow):
             self._config.tun_mtu_user_set = True
         self._store.save(self._config)
         self._set_ui_state(GatewayState.STARTING, "Поднятие CatAWG и настройка перехвата маршрутов...")
-        self._action_worker = GatewayActionWorker(self._engine, "start", self._config, self)
-        self._action_worker.finished_result.connect(self._on_action_finished)
-        self._action_worker.start()
+        worker = GatewayActionWorker(self._engine, "start", self._config, self)
+        worker.finished_result.connect(self._on_action_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_action_worker", None))
+        self._action_worker = worker
+        worker.start()
 
     def _stop_gateway(self) -> None:
         if self._stop_worker is not None and self._stop_worker.isRunning():
             return
+        self._reload_pending = False
         # Signal telemetry workers to stop asynchronously (NEVER call .wait(1500) on the GUI thread!)
         self._stop_telemetry_workers(blocking=False)
         self._set_ui_state(GatewayState.STOPPING, "Закрытие CatAWG и восстановление метрик AmneziaVPN...")
-        self._stop_worker = GatewayActionWorker(self._engine, "stop", None, self)
-        self._stop_worker.finished_result.connect(self._on_action_finished)
-        self._stop_worker.start()
+        worker = GatewayActionWorker(self._engine, "stop", None, self)
+        worker.finished_result.connect(self._on_action_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_stop_worker", None))
+        self._stop_worker = worker
+        worker.start()
 
     def _hot_reload_gateway(self) -> None:
         if self._engine.state != GatewayState.RUNNING:
             return
-        if self._action_worker is not None and self._action_worker.isRunning():
-            return
         self._store.save(self._config)
-        self._action_worker = GatewayActionWorker(self._engine, "reload", self._config, self)
-        self._action_worker.finished_result.connect(self._on_action_finished)
-        self._action_worker.start()
+        if self._action_worker is not None and self._action_worker.isRunning():
+            # Queue one coalesced catch-up reload so user edits are NEVER silently dropped
+            self._reload_pending = True
+            return
+        self._reload_pending = False
+        worker = GatewayActionWorker(self._engine, "reload", self._config, self)
+        worker.finished_result.connect(self._on_action_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: setattr(self, "_action_worker", None))
+        self._action_worker = worker
+        worker.start()
 
     def _format_running_detail(self) -> str:
         from utils.i18n import get_language
@@ -919,6 +955,9 @@ class MainWindow(QMainWindow):
                     self._latency_worker.update_tunnel_presence(has_t1=self._has_tunnel_1_ready(), has_t2=False)
             else:
                 QMessageBox.warning(self, "Применение режима", message)
+            if self._reload_pending and self._engine.state == GatewayState.RUNNING:
+                self._reload_pending = False
+                QTimer.singleShot(0, self._hot_reload_gateway)
 
     def _update_rail_status(self, state: GatewayState) -> None:
         en = get_language() == "en"
@@ -951,6 +990,38 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(build_app_icon(active=(state == GatewayState.RUNNING)))
         self._update_rail_status(state)
 
+    def _start_log_worker(self) -> None:
+        if self._engine.state != GatewayState.RUNNING or not self._diagnostics_page.logs_recording_enabled:
+            return
+        if self._log_worker is not None and self._log_worker.isRunning():
+            return
+        self._log_worker = CoreLogWorker(
+            port=self._engine.active_api_port,
+            secret=self._engine.api_secret,
+            parent=self,
+        )
+        self._log_worker.log_received.connect(self._on_log_message)
+        self._log_worker.start()
+
+    def _stop_log_worker(self, blocking: bool = False) -> None:
+        if self._log_worker is not None:
+            try:
+                self._log_worker.log_received.disconnect()
+            except Exception:
+                pass
+            self._log_worker.stop()
+            if blocking:
+                self._log_worker.wait(800)
+            else:
+                self._log_worker.finished.connect(self._log_worker.deleteLater)
+            self._log_worker = None
+
+    def _on_log_recording_toggled(self, recording: bool) -> None:
+        if recording:
+            self._start_log_worker()
+        else:
+            self._stop_log_worker(blocking=False)
+
     def _start_telemetry_workers(self) -> None:
         # Non-blocking teardown of previous workers (never freeze GUI for up to 3s!)
         self._stop_telemetry_workers(blocking=False)
@@ -964,13 +1035,8 @@ class MainWindow(QMainWindow):
         self._conn_worker.snapshot_ready.connect(self._on_telemetry_snapshot)
         self._conn_worker.start()
 
-        self._log_worker = CoreLogWorker(
-            port=active_port,
-            secret=self._engine.api_secret,
-            parent=self,
-        )
-        self._log_worker.log_received.connect(self._on_log_message)
-        self._log_worker.start()
+        # Start WS /logs ONLY when user explicitly unpaused log recording (0% CPU when paused!)
+        self._start_log_worker()
 
         self._latency_worker = LatencyProbeWorker(
             api_client=self._engine.api_client,
@@ -982,13 +1048,16 @@ class MainWindow(QMainWindow):
         self._latency_worker.start()
 
     def _on_telemetry_snapshot(self, snapshot: StreamTrafficSnapshot) -> None:
-        self._dashboard_page.update_telemetry(snapshot)
+        self._last_snapshot = snapshot
         ru_rx = snapshot.rx_delta_bytes.get(StreamType.DIRECT, 0)
         ru_tx = snapshot.tx_delta_bytes.get(StreamType.DIRECT, 0)
         vpn_rx = snapshot.rx_delta_bytes.get(StreamType.TUNNEL_1, 0) + snapshot.rx_delta_bytes.get(StreamType.TUNNEL_2, 0)
         vpn_tx = snapshot.tx_delta_bytes.get(StreamType.TUNNEL_1, 0) + snapshot.tx_delta_bytes.get(StreamType.TUNNEL_2, 0)
         self._traffic_stats.record_delta(ru_rx, ru_tx, vpn_rx, vpn_tx)
-        self._refresh_traffic_stats_ui()
+        # Skip expensive Qt widget repaints while hidden in tray, minimized, or viewing another page
+        if self.isVisible() and not self.isMinimized() and self._stack.currentWidget() is self._dashboard_page:
+            self._dashboard_page.update_telemetry(snapshot)
+            self._refresh_traffic_stats_ui()
 
     def _refresh_traffic_stats_ui(self, _period: str = "") -> None:
         period = self._dashboard_page.get_selected_stats_period()
@@ -1016,23 +1085,20 @@ class MainWindow(QMainWindow):
                 self._conn_worker.snapshot_ready.disconnect()
             except Exception:
                 pass
-        if self._log_worker is not None:
-            try:
-                self._log_worker.log_received.disconnect()
-            except Exception:
-                pass
+        self._stop_log_worker(blocking=blocking)
         if self._latency_worker is not None:
             try:
                 self._latency_worker.latencies_ready.disconnect()
             except Exception:
                 pass
-        for worker in (self._conn_worker, self._log_worker, self._latency_worker):
+        for worker in (self._conn_worker, self._latency_worker):
             if worker is not None:
                 worker.stop()
                 if blocking:
                     worker.wait(800)
+                else:
+                    worker.finished.connect(worker.deleteLater)
         self._conn_worker = None
-        self._log_worker = None
         self._latency_worker = None
 
     def _on_ping_requested(self, stream: StreamType) -> None:
@@ -1196,6 +1262,10 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        if self._stack.currentWidget() is self._dashboard_page:
+            if self._last_snapshot is not None and self._engine.state == GatewayState.RUNNING:
+                self._dashboard_page.update_telemetry(self._last_snapshot)
+            self._refresh_traffic_stats_ui()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._force_quit and self._engine.state == GatewayState.RUNNING and QSystemTrayIcon.isSystemTrayAvailable():
@@ -1221,15 +1291,26 @@ class MainWindow(QMainWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
-        if self._env_worker is not None and self._env_worker.isRunning():
-            self._env_worker.wait(800)
+        self._reload_pending = False
         if self._vpn_watcher is not None:
             self._vpn_watcher.stop()
             self._vpn_watcher.wait(1000)
             self._vpn_watcher = None
-        self._stop_telemetry_workers(blocking=False)
+        self._stop_telemetry_workers(blocking=True)
+        for w in (
+            self._env_worker,
+            self._action_worker,
+            self._stop_worker,
+            self._core_check_worker,
+            self._geo_worker,
+            self._core_dl_worker,
+            self._core_install_worker,
+        ):
+            if w is not None and w.isRunning():
+                w.wait(1500)
         if self._engine.state in (GatewayState.RUNNING, GatewayState.STARTING, GatewayState.STOPPING):
             self._engine.stop()
+        self._engine.api_client.close()
         self._traffic_stats.save(force=True)
         if self._dashboard_page.current_mtu() != self._config.tun_mtu:
             self._config.tun_mtu = self._dashboard_page.current_mtu()

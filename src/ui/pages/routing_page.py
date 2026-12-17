@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -579,7 +580,11 @@ class RoutingPage(QWidget):
                     f"border: 1px solid {p.border}; border-radius: 6px; padding: 3px 9px; font-size: 12px; font-weight: 700;"
                 )
 
-        entries_edit.textChanged.connect(_recount)
+        recount_timer = QTimer(dlg)
+        recount_timer.setSingleShot(True)
+        recount_timer.setInterval(150)
+        recount_timer.timeout.connect(_recount)
+        entries_edit.textChanged.connect(recount_timer.start)
         _recount()
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -832,7 +837,8 @@ class RoutingPage(QWidget):
             browse_btn.setVisible(cur_rt == RuleType.PROCESS_NAME)
 
         def _pick() -> None:
-            path, _ = QFileDialog.getOpenFileName(dlg, "Выберите программу", "", "Программы (*.exe);;Все файлы (*)")
+            flt = "macOS Apps (*.app);;All files (*)" if sys.platform == "darwin" else "Программы (*.exe);;Все файлы (*)"
+            path, _ = QFileDialog.getOpenFileName(dlg, "Select application" if en else "Выберите программу", "", flt)
             if path:
                 val_edit.setText(normalize_process_name(path))
 
@@ -885,6 +891,13 @@ class RoutingPage(QWidget):
         self.config_changed.emit()
 
     def refresh_exceptions(self) -> None:
+        self._list_container.setUpdatesEnabled(False)
+        try:
+            self._rebuild_exceptions_ui()
+        finally:
+            self._list_container.setUpdatesEnabled(True)
+
+    def _rebuild_exceptions_ui(self) -> None:
         while self._list_layout.count() > 0:
             item = self._list_layout.takeAt(0)
             if item.widget():

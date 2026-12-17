@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
+import select
+import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -124,12 +128,13 @@ class ConnectionsTelemetryWorker(QThread):
         while self._running:
             try:
                 ws = websocket.WebSocket()
-                ws.settimeout(0.8)
+                ws.settimeout(30.0)
                 ws.connect(url, http_proxy_host=None, http_proxy_port=None)
                 self._ws = ws
                 prev_conn_bytes.clear()
                 last_ts = time.monotonic()
                 first_tick = True
+                last_was_idle_zero = False
 
                 while self._running:
                     try:
@@ -151,6 +156,7 @@ class ConnectionsTelemetryWorker(QThread):
                     )
 
                     active_ids: set[str] = set()
+                    has_any_delta = False
                     for conn in conns:
                         cid = str(conn.get("id", ""))
                         if not cid:
@@ -170,6 +176,8 @@ class ConnectionsTelemetryWorker(QThread):
 
                         delta_dl = max(0, dl - prev_dl)
                         delta_ul = max(0, ul - prev_ul)
+                        if delta_dl or delta_ul:
+                            has_any_delta = True
                         snap.rx_delta_bytes[stream] += delta_dl
                         snap.tx_delta_bytes[stream] += delta_ul
                         snap.rx_bps[stream] += delta_dl / dt
@@ -182,6 +190,11 @@ class ConnectionsTelemetryWorker(QThread):
                         for stale_id in list(prev_conn_bytes.keys()):
                             if stale_id not in active_ids:
                                 prev_conn_bytes.pop(stale_id, None)
+
+                    is_idle_zero = (not active_ids) and (not has_any_delta)
+                    if is_idle_zero and last_was_idle_zero:
+                        continue
+                    last_was_idle_zero = is_idle_zero
 
                     if self._running:
                         self.snapshot_ready.emit(snap)
@@ -236,7 +249,7 @@ class CoreLogWorker(QThread):
         while self._running:
             try:
                 ws = websocket.WebSocket()
-                ws.settimeout(0.8)
+                ws.settimeout(30.0)
                 ws.connect(url, http_proxy_host=None, http_proxy_port=None)
                 self._ws = ws
 
@@ -337,27 +350,160 @@ class LatencyProbeWorker(QThread):
                     self.latencies_ready.emit(results)
 
 
+class _OsNetworkChangeListener:
+    """Event-driven OS network interface/route change monitor (0% idle CPU on Windows & macOS).
+
+    - Windows: subscribes to `iphlpapi.NotifyIpInterfaceChange` (kernel callback -> threading.Event).
+    - macOS: reads BSD `AF_ROUTE` routing socket via `select()` (wakes only on interface/route changes).
+    Falls back gracefully to timed wait if unavailable.
+    """
+
+    def __init__(self, wake_event: threading.Event) -> None:
+        self._wake_event = wake_event
+        self._win_handle: Optional[ctypes.c_void_p] = None
+        self._win_cb_ref = None
+        self._iphlpapi = None
+        self._mac_rt_sock: Optional[socket.socket] = None
+        self._mac_wake_r: Optional[socket.socket] = None
+        self._mac_wake_w: Optional[socket.socket] = None
+        self._mac_thread: Optional[threading.Thread] = None
+        self._closed = False
+        self.event_driven = False
+
+    def start(self) -> bool:
+        if sys.platform == "win32":
+            return self._start_windows()
+        if sys.platform == "darwin":
+            return self._start_macos()
+        return False
+
+    def _start_windows(self) -> bool:
+        try:
+            iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+            cb_type = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
+
+            def _on_change(_ctx, _row, _notif_type) -> None:
+                self._wake_event.set()
+
+            cb_ref = cb_type(_on_change)
+            handle = ctypes.c_void_p()
+            iphlpapi.NotifyIpInterfaceChange.argtypes = [
+                ctypes.c_uint16,
+                cb_type,
+                ctypes.c_void_p,
+                ctypes.c_ubyte,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            iphlpapi.NotifyIpInterfaceChange.restype = ctypes.c_uint32
+            iphlpapi.CancelMibChangeNotify2.argtypes = [ctypes.c_void_p]
+            iphlpapi.CancelMibChangeNotify2.restype = ctypes.c_uint32
+
+            # AF_INET = 2, InitialNotification = False (0)
+            rc = iphlpapi.NotifyIpInterfaceChange(2, cb_ref, None, 0, ctypes.byref(handle))
+            if rc == 0 and handle.value:
+                self._iphlpapi = iphlpapi
+                self._win_cb_ref = cb_ref
+                self._win_handle = handle
+                self.event_driven = True
+                return True
+        except Exception as exc:
+            logger.debug("Win32 NotifyIpInterfaceChange unavailable, using fallback: %s", exc)
+        return False
+
+    def _start_macos(self) -> bool:
+        af_route = getattr(socket, "AF_ROUTE", None)
+        if af_route is None:
+            return False
+        try:
+            rt_sock = socket.socket(af_route, socket.SOCK_RAW)
+            rt_sock.setblocking(False)
+            wake_r, wake_w = socket.socketpair()
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
+            self._mac_rt_sock = rt_sock
+            self._mac_wake_r = wake_r
+            self._mac_wake_w = wake_w
+
+            def _route_loop() -> None:
+                while not self._closed:
+                    try:
+                        readable, _, _ = select.select([rt_sock, wake_r], [], [])
+                    except (OSError, ValueError):
+                        break
+                    if wake_r in readable:
+                        try:
+                            wake_r.recv(64)
+                        except OSError:
+                            pass
+                        break
+                    if rt_sock in readable:
+                        try:
+                            while True:
+                                rt_sock.recv(4096)
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            break
+                        self._wake_event.set()
+
+            self._mac_thread = threading.Thread(target=_route_loop, name="MacRouteEvents", daemon=True)
+            self._mac_thread.start()
+            self.event_driven = True
+            return True
+        except Exception as exc:
+            logger.debug("macOS AF_ROUTE listener unavailable, using fallback: %s", exc)
+            self.close()
+            return False
+
+    def close(self) -> None:
+        self._closed = True
+        if self._win_handle is not None and self._iphlpapi is not None:
+            try:
+                self._iphlpapi.CancelMibChangeNotify2(self._win_handle)
+            except Exception:
+                pass
+            self._win_handle = None
+            self._win_cb_ref = None
+        if self._mac_wake_w is not None:
+            try:
+                self._mac_wake_w.send(b"\x01")
+            except OSError:
+                pass
+        for s in (self._mac_rt_sock, self._mac_wake_r, self._mac_wake_w):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        self._mac_rt_sock = None
+        self._mac_wake_r = None
+        self._mac_wake_w = None
+
+
 class ExternalVpnWatcher(QThread):
-    """Watches Windows network interfaces using zero-cost `psutil` checks and refreshes via PowerShell ONLY on change."""
+    """Event-driven network interface watcher (0% idle CPU, zero periodic PowerShell/subprocess spawns)."""
 
     external_vpn_changed = Signal(object)  # Optional[NetworkAdapterInfo]
 
-    def __init__(self, preferred_name: str = "AUTO", interval_ms: int = 1500, parent=None) -> None:
+    def __init__(self, preferred_name: str = "AUTO", interval_ms: int = 3500, parent=None) -> None:
         super().__init__(parent)
         self._preferred_name = preferred_name
-        self._interval_sec = max(0.5, interval_ms / 1000.0)
+        self._interval_sec = max(1.0, interval_ms / 1000.0)
         self._running = True
         self._stop_evt = threading.Event()
+        self._wake_evt = threading.Event()
         self._force_rescan = threading.Event()
         self._last_key: Optional[tuple[str, str, str, int, str, str]] = None
 
     def set_preferred_name(self, preferred_name: str) -> None:
         self._preferred_name = preferred_name
         self._force_rescan.set()
+        self._wake_evt.set()
 
     def stop(self) -> None:
         self._running = False
         self._stop_evt.set()
+        self._wake_evt.set()
 
     @staticmethod
     def _fast_nic_signature() -> tuple[tuple[str, bool, tuple[str, ...]], ...]:
@@ -382,66 +528,83 @@ class ExternalVpnWatcher(QThread):
     def run(self) -> None:
         from network.interface_detector import list_network_adapters
 
+        listener = _OsNetworkChangeListener(self._wake_evt)
+        event_driven = listener.start()
+
         first_run = True
         pending_handshake = False
         last_fast_sig: Optional[tuple[tuple[str, bool, tuple[str, ...]], ...]] = None
-        last_full_ps_ts = 0.0
 
-        while self._running:
-            try:
-                cur_fast_sig = self._fast_nic_signature()
-                forced = self._force_rescan.is_set()
-                if forced:
-                    self._force_rescan.clear()
+        try:
+            while self._running:
+                try:
+                    cur_fast_sig = self._fast_nic_signature()
+                    forced = self._force_rescan.is_set()
+                    if forced:
+                        self._force_rescan.clear()
 
-                now = time.monotonic()
-                need_ps_refresh = (
-                    first_run
-                    or forced
-                    or pending_handshake
-                    or (cur_fast_sig != last_fast_sig)
-                    or ((now - last_full_ps_ts) >= 30.0)
-                )
-
-                if need_ps_refresh:
-                    last_fast_sig = cur_fast_sig
-                    last_full_ps_ts = now
-                    list_network_adapters(TUN_DEVICE_NAME, force_refresh=True)
-                    adapter: Optional[NetworkAdapterInfo] = detect_active_external_vpn(
-                        preferred_name=self._preferred_name,
-                        own_tun_name=TUN_DEVICE_NAME,
+                    need_refresh = (
+                        first_run
+                        or forced
+                        or pending_handshake
+                        or (cur_fast_sig != last_fast_sig)
                     )
-                    # If AmneziaVPN adapter just appeared but hasn't finished assigning IPv4 + DNS/route yet,
-                    # keep checking until handshake completes before hijacking routes.
-                    if adapter is not None and (
-                        not adapter.ipv4 or (not adapter.dns_servers and not adapter.has_default_route)
-                    ):
-                        pending_handshake = True
-                        adapter = None
-                    else:
-                        pending_handshake = False
 
-                    primary_dns = adapter.dns_servers[0] if (adapter and adapter.dns_servers) else ""
-                    cur_key = (
-                        (
-                            adapter.name,
-                            adapter.ipv4,
-                            adapter.gateway,
-                            adapter.interface_index,
-                            primary_dns,
-                            adapter.description,
+                    if need_refresh:
+                        last_fast_sig = cur_fast_sig
+                        list_network_adapters(TUN_DEVICE_NAME, force_refresh=True)
+                        adapter: Optional[NetworkAdapterInfo] = detect_active_external_vpn(
+                            preferred_name=self._preferred_name,
+                            own_tun_name=TUN_DEVICE_NAME,
                         )
-                        if adapter
-                        else None
-                    )
-                    if first_run or forced or cur_key != self._last_key:
-                        first_run = False
-                        self._last_key = cur_key
-                        if self._running:
-                            self.external_vpn_changed.emit(adapter)
-            except Exception as exc:
-                logger.debug("ExternalVpnWatcher poll error: %s", exc)
+                        if adapter is not None and (
+                            not adapter.ipv4 or (not adapter.dns_servers and not adapter.has_default_route)
+                        ):
+                            pending_handshake = True
+                            adapter = None
+                        else:
+                            pending_handshake = False
 
-            self._stop_evt.wait(self._interval_sec)
-            if not self._running:
-                return
+                        primary_dns = adapter.dns_servers[0] if (adapter and adapter.dns_servers) else ""
+                        cur_key = (
+                            (
+                                adapter.name,
+                                adapter.ipv4,
+                                adapter.gateway,
+                                adapter.interface_index,
+                                primary_dns,
+                                adapter.description,
+                            )
+                            if adapter
+                            else None
+                        )
+                        if first_run or forced or cur_key != self._last_key:
+                            first_run = False
+                            self._last_key = cur_key
+                            if self._running:
+                                self.external_vpn_changed.emit(adapter)
+                except Exception as exc:
+                    logger.debug("ExternalVpnWatcher poll error: %s", exc)
+
+                if not self._running:
+                    return
+
+                # Sleep until OS network event fires (or short retry during VPN handshake)
+                if pending_handshake:
+                    wait_sec: Optional[float] = 1.5
+                elif event_driven:
+                    wait_sec = None  # Pure event-driven: 0 wakeups/sec while idle!
+                else:
+                    wait_sec = self._interval_sec
+
+                self._wake_evt.wait(wait_sec)
+                self._wake_evt.clear()
+                if not self._running:
+                    return
+                # Debounce rapid kernel interface event bursts (e.g. Wintun IP + route + DNS assignment)
+                if event_driven and not self._force_rescan.is_set():
+                    if self._stop_evt.wait(0.35):
+                        return
+                    self._wake_evt.clear()
+        finally:
+            listener.close()

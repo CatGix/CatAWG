@@ -21,7 +21,13 @@ def is_admin() -> bool:
 
 
 def _escape_applescript_string(s: str) -> str:
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
 
 
 def relaunch_as_admin(extra_args: Optional[list[str]] = None) -> bool:

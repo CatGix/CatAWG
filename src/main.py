@@ -20,7 +20,7 @@ if "--catawg-supervisor" in sys.argv:
 
         raise SystemExit(run_supervisor(sys.argv[_idx + 1]))
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, QSocketNotifier, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -72,7 +72,7 @@ class NoWheelControlFilter(QObject):
 
 def main() -> int:
     logger = setup_logging()
-    logger.info("Starting CatAWG v1.02...")
+    logger.info("Starting CatAWG v1.03...")
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
@@ -103,39 +103,57 @@ def main() -> int:
         )
         return 0
 
-    # Self-heal any orphaned routes or DNS shield left by a power loss / forced kill
-    if sys.platform == "darwin":
-        import threading
-        from config_builder.generator import TUN_DEVICE_NAME
-        from network.interface_detector import is_tun_adapter_present
-        from network.route_guard import (
-            has_pending_route_backup,
-            remove_nrpt_dns_shield,
-            restore_intercept_metrics,
-        )
+    # Self-heal any orphaned routes or DNS shield left by a power loss / forced kill (Windows & macOS, non-blocking)
+    def _startup_self_heal() -> None:
+        try:
+            from config_builder.generator import TUN_DEVICE_NAME
+            from network.interface_detector import is_tun_adapter_present
+            from network.route_guard import (
+                has_pending_route_backup,
+                remove_nrpt_dns_shield,
+                restore_intercept_metrics,
+            )
 
-        if not is_tun_adapter_present(TUN_DEVICE_NAME) and has_pending_route_backup():
-            logger.warning("Found orphaned macOS route/DNS backup on startup — restoring clean routes...")
-            try:
+            if is_tun_adapter_present(TUN_DEVICE_NAME):
+                return
+            if has_pending_route_backup():
+                logger.warning("Found orphaned route/DNS backup on startup — restoring clean routes...")
                 restore_intercept_metrics()
-            except Exception as exc:
-                logger.warning("Startup route recovery warning: %s", exc)
-        else:
-            def _cleanup_orphaned_shield() -> None:
-                try:
-                    if not is_tun_adapter_present(TUN_DEVICE_NAME):
-                        remove_nrpt_dns_shield()
-                except Exception:
-                    pass
+            else:
+                remove_nrpt_dns_shield()
+        except Exception as exc:
+            logger.warning("Startup route/DNS recovery warning: %s", exc)
 
-            threading.Thread(target=_cleanup_orphaned_shield, daemon=True).start()
+    import socket as _socket
+    import threading
+
+    threading.Thread(target=_startup_self_heal, name="StartupSelfHeal", daemon=True).start()
 
     window = MainWindow()
 
-    def _handle_signal(_signum, _frame) -> None:
+    # Async-signal-safe termination bridge: signal handler writes 1 byte to a non-blocking socketpair,
+    # and QSocketNotifier invokes graceful shutdown cleanly on the Qt GUI thread (zero deadlock risk).
+    sig_r, sig_w = _socket.socketpair()
+    sig_r.setblocking(False)
+    sig_w.setblocking(False)
+
+    def _on_signal_wakeup() -> None:
+        try:
+            sig_r.recv(64)
+        except OSError:
+            pass
         logger.info("Received termination signal — running graceful shutdown...")
         window.shutdown_synchronously()
         app.quit()
+
+    sig_notifier = QSocketNotifier(sig_r.fileno(), QSocketNotifier.Type.Read, app)
+    sig_notifier.activated.connect(_on_signal_wakeup)
+
+    def _handle_signal(_signum, _frame) -> None:
+        try:
+            sig_w.send(b"\x01")
+        except OSError:
+            pass
 
     signal.signal(signal.SIGINT, _handle_signal)
     if hasattr(signal, "SIGTERM"):
@@ -150,9 +168,15 @@ def main() -> int:
 
     exit_code = app.exec()
     window.shutdown_synchronously()
+    sig_notifier.setEnabled(False)
+    for _sock in (sig_r, sig_w):
+        try:
+            _sock.close()
+        except OSError:
+            pass
     guard.release()
     logging.shutdown()
-    os._exit(exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

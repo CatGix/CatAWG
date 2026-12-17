@@ -23,7 +23,7 @@ from utils.logger import get_executable_dir, get_privileged_bin_dir, get_project
 
 logger = logging.getLogger("netgate.updater")
 
-USER_AGENT = "CatAWG-Updater/1.02"
+USER_AGENT = "CatAWG-Updater/1.03"
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 160 * 1024 * 1024  # 160 MB ZipBomb guard
 
 
@@ -130,6 +130,27 @@ def resolve_latest_mihomo_release(
     if not dl_url:
         dl_url = f"https://github.com/{repo}/releases/download/{tag}/{zip_name}"
 
+    # 3. If API was rate-limited and didn't return digest, still fetch release checksums directly over HTTPS
+    if not expected_sha256:
+        for cs_name in (f"{zip_name}.sha256", "sha256sums", "checksums.txt"):
+            try:
+                cs_resp = requests.get(
+                    f"https://github.com/{repo}/releases/download/{tag}/{cs_name}",
+                    headers=headers,
+                    timeout=10.0,
+                )
+                if cs_resp.status_code == 200:
+                    for line in cs_resp.text.splitlines():
+                        if zip_name in line or cs_name.endswith(".sha256"):
+                            m_hash = re.search(r"\b([a-fA-F0-9]{64})\b", line)
+                            if m_hash:
+                                expected_sha256 = m_hash.group(1).lower()
+                                break
+                    if expected_sha256:
+                        break
+            except requests.RequestException:
+                continue
+
     return tag, dl_url, expected_sha256
 
 
@@ -161,19 +182,28 @@ def _stream_download(url: str, dst: Path, timeout: float = 60.0) -> tuple[int, s
 
 
 def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> None:
-    """Extract ZIP archive safely with ZipSlip path-traversal and ZipBomb size checks."""
+    """Extract ZIP archive safely with ZipSlip path-traversal and streaming actual-byte ZipBomb checks."""
     extract_root = extract_dir.resolve()
     extract_root.mkdir(parents=True, exist_ok=True)
-    total_uncompressed = 0
+    total_written = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
-            total_uncompressed += max(0, int(info.file_size))
-            if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
-                raise RuntimeError("Превышен допустимый размер архива Mihomo (защита от ZipBomb).")
             member_target = (extract_root / info.filename).resolve()
             if extract_root not in member_target.parents and member_target != extract_root:
                 raise RuntimeError(f"Небезопасный путь внутри архива: {info.filename}")
-        zf.extractall(extract_root)
+            if info.is_dir():
+                member_target.mkdir(parents=True, exist_ok=True)
+                continue
+            member_target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_fp, member_target.open("wb") as dst_fp:
+                while True:
+                    chunk = src_fp.read(262144)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                        raise RuntimeError("Превышен допустимый размер архива Mihomo (защита от ZipBomb).")
+                    dst_fp.write(chunk)
 
 
 def _atomic_replace_with_retry(src: Path, dst: Path, retries: int = 5) -> None:

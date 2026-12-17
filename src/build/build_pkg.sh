@@ -7,7 +7,7 @@ PYTHON_BIN="${PYTHON_BIN:-/tmp/catawg_mac_venv/bin/python}"
 PYINSTALLER_BIN="${PYINSTALLER_BIN:-/tmp/catawg_mac_venv/bin/pyinstaller}"
 STAGE_DIR="/tmp/catawg_mac_build"
 DIST_OUT="$PROJECT_DIR/dist"
-APP_VERSION="1.02"
+APP_VERSION="1.03"
 PKG_NAME="CatAWG-${APP_VERSION}-macOS-arm64.pkg"
 
 echo "==> [1/5] Generating macOS .icns icon..."

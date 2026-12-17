@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -32,9 +33,8 @@ def _resolve_real_user_home() -> Path:
     return Path.home()
 
 
-def get_app_data_dir() -> Path:
-    """Return writable data directory for user settings, logs, and runtime state."""
-    override = os.environ.get("CATAWG_DATA_DIR")
+@lru_cache(maxsize=4)
+def _resolve_app_data_dir_cached(override: str) -> Path:
     if override:
         base = Path(override)
         base.mkdir(parents=True, exist_ok=True)
@@ -53,8 +53,14 @@ def get_app_data_dir() -> Path:
     return base
 
 
+def get_app_data_dir() -> Path:
+    """Return writable data directory for user settings, logs, and runtime state (cached per env override)."""
+    return _resolve_app_data_dir_cached(os.environ.get("CATAWG_DATA_DIR") or "")
+
+
+@lru_cache(maxsize=1)
 def get_privileged_bin_dir() -> Path:
-    """Return binary directory for updated mihomo core."""
+    """Return binary directory for updated mihomo core (cached)."""
     if sys.platform == "darwin":
         if os.geteuid() == 0:
             candidate = Path("/Library/Application Support/CatAWG/bin")

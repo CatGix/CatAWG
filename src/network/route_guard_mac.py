@@ -307,6 +307,7 @@ def apply_intercept_metrics(
     smhnr_dns_shield: bool = True,
     enforce_strong_host: bool = True,
     tun_dns_ip: str = SHIELD_HIJACK_DNS,
+    tun_routes: Optional[list[str]] = None,
 ) -> tuple[bool, str]:
     """Configure macOS routing table & Zero-DNS-Leak shield cleanly."""
     if sys.platform != "darwin" or os.geteuid() != 0:
@@ -388,6 +389,9 @@ def apply_intercept_metrics(
     existing_backup["added_phys_endpoints"] = added_eps
     existing_backup["vpn_dns_prefixes"] = added_vpn_dns
     existing_backup["dns_shield_active"] = dns_shield_applied
+    clean_tun_routes = _sanitize_ipv4_cidrs(tun_routes)
+    if clean_tun_routes:
+        existing_backup["tun_routes"] = clean_tun_routes
 
     try:
         bf.write_text(json.dumps(existing_backup, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -404,6 +408,46 @@ def apply_intercept_metrics(
         state_txt = "активен" if dns_shield_applied else "не применился"
         parts.append(f"DNS-щит macOS ({svc_name} → {clean_tun_dns}: {state_txt})")
     return True, "Маршруты macOS и защита от DNS-утечек активны: " + ", ".join(parts) + "."
+
+
+def _list_bsd_routes_for_iface(iface_name: str) -> list[str]:
+    """Query `netstat -rn -f inet` and return all CIDR/host destinations currently bound to `iface_name`."""
+    clean = _sanitize_iface(iface_name)
+    if not clean:
+        return []
+    ok, out = _run_root_cmd(["/usr/sbin/netstat", "-rn", "-f", "inet"], timeout=4.0)
+    if not ok or not out:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        dest, _gw, _flags, iface = parts[0], parts[1], parts[2], parts[3]
+        if iface.lower() != clean.lower() or dest in ("Destination", "default"):
+            continue
+        if dest not in seen:
+            seen.add(dest)
+            found.append(dest)
+    return found
+
+
+def _delete_tun_routes(tun_name: str, saved_routes: Optional[list[str]] = None) -> None:
+    """Remove saved dynamic TUN routes, fallback /2 routes, and any live BSD routes still bound to `tun_name`."""
+    clean_tun = _sanitize_iface(tun_name) or "utun19"
+    candidates: list[str] = list(
+        dict.fromkeys(
+            _sanitize_ipv4_cidrs(saved_routes)
+            + ["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"]
+        )
+    )
+    for pfx in candidates:
+        _run_root_cmd(["/sbin/route", "-n", "delete", "-net", pfx, "-interface", clean_tun])
+    # Sweep any remaining dynamically-split routes still present in the kernel table
+    for dest in _list_bsd_routes_for_iface(clean_tun):
+        flag = "-net" if "/" in dest else "-host"
+        _run_root_cmd(["/sbin/route", "-n", "delete", flag, dest, "-interface", clean_tun])
 
 
 def restore_intercept_metrics(
@@ -444,10 +488,10 @@ def restore_intercept_metrics(
     if clean_vpn and data.get("added_ifscope_vpn"):
         _run_root_cmd(["/sbin/route", "-n", "delete", "-ifscope", clean_vpn, "default"])
 
-    # 3. Remove any leftover routes still pointing to our TUN
+    # 3. Remove any leftover dynamic or fallback routes still pointing to our TUN
     tun_name = _sanitize_iface(str(data.get("tun_name") or "utun19"))
-    for pfx in ("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"):
-        _run_root_cmd(["/sbin/route", "-n", "delete", "-net", pfx, "-interface", tun_name])
+    saved_tun_routes = data.get("tun_routes") if isinstance(data.get("tun_routes"), list) else []
+    _delete_tun_routes(tun_name, saved_tun_routes)
 
     # 3. Remove CatAWG-added /32 physical endpoint routes
     added_eps = _sanitize_ipv4_cidrs(
@@ -481,8 +525,7 @@ def cleanup_stale_tun_routes(device_name: str = "utun19") -> tuple[bool, list[st
     if os.geteuid() == 0:
         remove_nrpt_dns_shield()
         clean_dev = _sanitize_iface(device_name) or "utun19"
-        for pfx in ("0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"):
-            _run_root_cmd(["/sbin/route", "-n", "delete", "-net", pfx, "-interface", clean_dev])
+        _delete_tun_routes(clean_dev)
         flush_macos_dns_cache()
 
     if not is_tun_adapter_present(device_name):

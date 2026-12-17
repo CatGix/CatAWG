@@ -114,12 +114,14 @@ LIGHT_PALETTE = ThemePalette(
 
 
 def _ensure_checkmark_png(is_dark: bool) -> str:
-    """Render a crisp antialiased PNG checkmark icon on disk and return its QSS-safe forward-slash path."""
+    """Render a crisp antialiased PNG checkmark icon on disk once and return its QSS-safe forward-slash path."""
     assets_dir = get_app_data_dir() / "ui_assets"
-    assets_dir.mkdir(parents=True, exist_ok=True)
     filename = "check_dark_v2.png" if is_dark else "check_light_v2.png"
     png_path = assets_dir / filename
     try:
+        if png_path.is_file() and png_path.stat().st_size > 0:
+            return png_path.resolve().as_posix()
+        assets_dir.mkdir(parents=True, exist_ok=True)
         pm = QPixmap(20, 20)
         pm.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pm)

@@ -1,8 +1,8 @@
-; Inno Setup 6 script for CatAWG Windows 11 Network Gateway (v1.02)
+; Inno Setup 6 script for CatAWG Windows 11 Network Gateway (v1.03)
 ; Produces: dist\CatAWG_Setup.exe
 
 #define MyAppName "CatAWG"
-#define MyAppVersion "1.02"
+#define MyAppVersion "1.03"
 #define MyAppPublisher "Oleg"
 #define MyAppExeName "CatAWG.exe"
 #define MyAppDescription "CatAWG — Split-Tunneling Gateway for AmneziaVPN"
@@ -13,7 +13,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.0.2.0
+VersionInfoVersion=1.0.3.0
 VersionInfoCompany=Oleg
 VersionInfoDescription={#MyAppDescription}
 VersionInfoProductName={#MyAppName}
@@ -66,7 +66,6 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Запустить {#MyAppName}
 ; Stop running processes and cleanly remove NRPT DNS shield + scheduled autostart task before uninstalling
 Filename: "taskkill.exe"; Parameters: "/IM CatAWG.exe"; Flags: runhidden waituntilterminated; RunOnceId: "GracefulCatAWG"
 Filename: "taskkill.exe"; Parameters: "/IM CatAWG.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillCatAWG"
-Filename: "taskkill.exe"; Parameters: "/IM CatAWG.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillCatAWG"
 Filename: "taskkill.exe"; Parameters: "/IM mihomo.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillMihomo"
 Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""$ErrorActionPreference='SilentlyContinue'; Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq 'CatAWG_DNS_Shield' }} | Remove-DnsClientNrptRule -Force; Clear-DnsClientCache"""; Flags: runhidden waituntilterminated; RunOnceId: "CleanNrptShield"
 Filename: "schtasks.exe"; Parameters: "/Delete /F /TN ""CatAWG AutoStart"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAutoStart"
@@ -80,7 +79,6 @@ begin
   Exec('taskkill.exe', '/IM CatAWG.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(1200);
   // 2. Ensure no locked binaries remain before overwriting files
-  Exec('taskkill.exe', '/IM CatAWG.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM CatAWG.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM mihomo.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // 3. Guarantee NRPT DNS shield (198.19.0.2) is removed even if process was force-killed or setup is cancelled

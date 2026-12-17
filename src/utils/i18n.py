@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import sys
+
 _CURRENT_LANG = "ru"
+_OS_NAME = "macOS" if sys.platform == "darwin" else "Windows"
+_TRAY_NAME_RU = "строку меню macOS" if sys.platform == "darwin" else "системный трей Windows"
+_TRAY_NAME_EN = "macOS menu bar" if sys.platform == "darwin" else "Windows system tray"
 
 
 def set_language(lang: str) -> None:
@@ -45,7 +50,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "tray_quit": {"ru": "Выход (остановить шлюз)", "en": "Exit (stop gateway)"},
     "tray_tip_active": {"ru": "CatAWG — Шлюз активен", "en": "CatAWG — Gateway active"},
     "tray_tip_starting": {"ru": "CatAWG — Инициализация...", "en": "CatAWG — Initializing..."},
-    "tray_tip_stopping": {"ru": "CatAWG — Восстановление маршрутов Windows...", "en": "CatAWG — Restoring Windows routes..."},
+    "tray_tip_stopping": {"ru": f"CatAWG — Восстановление маршрутов {_OS_NAME}...", "en": f"CatAWG — Restoring {_OS_NAME} routes..."},
     "tray_tip_stopped": {"ru": "CatAWG — Остановлен", "en": "CatAWG — Stopped"},
     # Modes
     "mode_split_title": {
@@ -76,8 +81,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Creating TUN adapter and configuring routes...",
     },
     "dash_sub_stopping": {
-        "ru": "Закрытие TUN и восстановление маршрутов Windows...",
-        "en": "Closing TUN and restoring Windows routes...",
+        "ru": f"Закрытие TUN и восстановление маршрутов {_OS_NAME}...",
+        "en": f"Closing TUN and restoring {_OS_NAME} routes...",
     },
     "dash_admin_warn": {
         "ru": "⚠ Приложение запущено без прав администратора. Для создания TUN-адаптера и маршрутизации нажмите «Перезапустить от имени администратора».",
@@ -154,7 +159,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "diag_filter_err": {"ru": "Только ошибки", "en": "Errors only"},
     "diag_clear_btn": {"ru": "Очистить", "en": "Clear"},
     # About page
-    "about_version": {"ru": "Версия программы 1.02", "en": "Version 1.02"},
+    "about_version": {"ru": "Версия программы 1.03", "en": "Version 1.03"},
     "about_desc": {
         "ru": (
             "CatAWG — программа для раздельной маршрутизации трафика в связке с AmneziaVPN. "
@@ -174,8 +179,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     # Dialogs
     "already_running_title": {"ru": "CatAWG уже запущен", "en": "CatAWG is already running"},
     "already_running_body": {
-        "ru": "Экземпляр CatAWG уже работает (проверьте системный трей Windows).",
-        "en": "An instance of CatAWG is already running (check the Windows system tray).",
+        "ru": f"Экземпляр CatAWG уже работает (проверьте {_TRAY_NAME_RU}).",
+        "en": f"An instance of CatAWG is already running (check the {_TRAY_NAME_EN}).",
     },
     "geo_sources_title": {"ru": "Источники баз GeoIP и GeoSite", "en": "GeoIP & GeoSite Sources"},
     "btn_save": {"ru": "Сохранить", "en": "Save"},

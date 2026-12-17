@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
@@ -559,6 +560,7 @@ class DashboardPage(QWidget):
         self._last_physical_name: str = ""
         self._last_dl_bytes: int = 0
         self._last_ul_bytes: int = 0
+        self._last_stats_sig: Optional[tuple] = None
 
         # Build initial layout (defaults to wide layout, adapts instantly on show/resize)
         self._update_responsive_layout(900)
@@ -1010,7 +1012,8 @@ class DashboardPage(QWidget):
         if not is_admin:
             warnings.append("Приложение запущено без прав Администратора — создание CatAWG невозможно.")
         if not mihomo_path:
-            warnings.append("Не найден бинарник mihomo (macOS arm64) в папке assets/bin/.")
+            bin_hint = "mihomo (macOS arm64)" if sys.platform == "darwin" else "mihomo.exe"
+            warnings.append(f"Не найден бинарник {bin_hint} в папке assets/bin/.")
 
         if warnings:
             self._alert_label.setText("⚠  " + "  •  ".join(warnings))
@@ -1113,11 +1116,12 @@ class DashboardPage(QWidget):
             )
         self._last_dl_bytes = snapshot.total_download_bytes
         self._last_ul_bytes = snapshot.total_upload_bytes
-        prefix = "Session:" if get_language() == "en" else "Сессия:"
-        self._session_totals.setText(
-            f"{prefix} ↓ {format_bytes(snapshot.total_download_bytes)}  "
-            f"↑ {format_bytes(snapshot.total_upload_bytes)}"
-        )
+        if self._session_totals.isVisible():
+            prefix = "Session:" if get_language() == "en" else "Сессия:"
+            self._session_totals.setText(
+                f"{prefix} ↓ {format_bytes(snapshot.total_download_bytes)}  "
+                f"↑ {format_bytes(snapshot.total_upload_bytes)}"
+            )
 
     def set_stream_probing(self, stream: StreamType) -> None:
         if stream in self._cards:
@@ -1185,14 +1189,20 @@ class DashboardPage(QWidget):
         ru_pct = int(round((ru_tot / total_sum) * 100)) if total_sum > 0 else 0
         vpn_pct = int(round((vpn_tot / total_sum) * 100)) if total_sum > 0 else 0
 
-        self._ru_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(ru_tot)} • {ru_pct}%")
-        self._ru_stat_bar.setValue(ru_pct)
-        self._ru_stat_dlul.setText(
-            f"↓ {format_traffic_mb_gb_tb(ru_rx)}  •  ↑ {format_traffic_mb_gb_tb(ru_tx)}"
-        )
+        ru_tot_txt = f"{prefix} {format_traffic_mb_gb_tb(ru_tot)} • {ru_pct}%"
+        ru_dlul_txt = f"↓ {format_traffic_mb_gb_tb(ru_rx)}  •  ↑ {format_traffic_mb_gb_tb(ru_tx)}"
+        vpn_tot_txt = f"{prefix} {format_traffic_mb_gb_tb(vpn_tot)} • {vpn_pct}%"
+        vpn_dlul_txt = f"↓ {format_traffic_mb_gb_tb(vpn_rx)}  •  ↑ {format_traffic_mb_gb_tb(vpn_tx)}"
 
-        self._vpn_stat_total.setText(f"{prefix} {format_traffic_mb_gb_tb(vpn_tot)} • {vpn_pct}%")
+        sig = (ru_tot_txt, ru_pct, ru_dlul_txt, vpn_tot_txt, vpn_pct, vpn_dlul_txt)
+        if sig == self._last_stats_sig:
+            return
+        self._last_stats_sig = sig
+
+        self._ru_stat_total.setText(ru_tot_txt)
+        self._ru_stat_bar.setValue(ru_pct)
+        self._ru_stat_dlul.setText(ru_dlul_txt)
+
+        self._vpn_stat_total.setText(vpn_tot_txt)
         self._vpn_stat_bar.setValue(vpn_pct)
-        self._vpn_stat_dlul.setText(
-            f"↓ {format_traffic_mb_gb_tb(vpn_rx)}  •  ↑ {format_traffic_mb_gb_tb(vpn_tx)}"
-        )
+        self._vpn_stat_dlul.setText(vpn_dlul_txt)

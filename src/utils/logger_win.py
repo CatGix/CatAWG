@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -20,8 +21,9 @@ def _is_writable_dir(path: Path) -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
 def get_app_data_dir() -> Path:
-    """Return writable data directory for user settings, logs, and runtime state."""
+    """Return writable data directory for user settings, logs, and runtime state (cached)."""
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         # Any Inno Setup installation (whether under Program Files or a custom folder like D:\Apps\CatAWG)
@@ -47,8 +49,9 @@ def get_app_data_dir() -> Path:
     return base
 
 
+@lru_cache(maxsize=1)
 def get_privileged_bin_dir() -> Path:
-    """Return admin-protected binary directory for updated mihomo.exe (prevents %LOCALAPPDATA% LPE)."""
+    """Return admin-protected binary directory for updated mihomo.exe (cached; prevents %LOCALAPPDATA% LPE)."""
     if sys.platform == "win32":
         prog_data = os.environ.get("PROGRAMDATA")
         if prog_data:

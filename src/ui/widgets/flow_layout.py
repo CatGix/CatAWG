@@ -16,11 +16,6 @@ class FlowLayout(QLayout):
         self._v_spacing = v_spacing
         self.setContentsMargins(margin, margin, margin, margin)
 
-    def __del__(self) -> None:
-        item = self.takeAt(0)
-        while item is not None:
-            item = self.takeAt(0)
-
     def addItem(self, item: QLayoutItem) -> None:
         self._items.append(item)
 

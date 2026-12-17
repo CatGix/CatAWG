@@ -38,6 +38,11 @@ class StateStore:
                 return cfg
             except Exception as exc:
                 logger.error("Failed to load state from %s: %s", self.path, exc)
+                try:
+                    backup_path = self.path.with_suffix(".corrupt.bak")
+                    backup_path.write_bytes(self.path.read_bytes())
+                except OSError:
+                    pass
                 return self._create_initial_config()
 
     def save(self, config: AppConfig) -> None:

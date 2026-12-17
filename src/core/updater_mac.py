@@ -24,7 +24,7 @@ from utils.logger import get_executable_dir, get_privileged_bin_dir, get_project
 
 logger = logging.getLogger("netgate.updater")
 
-USER_AGENT = "CatAWG-Updater/1.02"
+USER_AGENT = "CatAWG-Updater/1.03"
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 160 * 1024 * 1024  # 160 MB guard
 MIHOMO_BIN_NAME = "mihomo"
 
@@ -129,6 +129,26 @@ def resolve_latest_mihomo_release(
     gz_name = f"mihomo-darwin-arm64-{tag}.gz"
     if not dl_url:
         dl_url = f"https://github.com/{repo}/releases/download/{tag}/{gz_name}"
+
+    if not expected_sha256:
+        for cs_name in (f"{gz_name}.sha256", "sha256sums", "checksums.txt"):
+            try:
+                cs_resp = requests.get(
+                    f"https://github.com/{repo}/releases/download/{tag}/{cs_name}",
+                    headers=headers,
+                    timeout=10.0,
+                )
+                if cs_resp.status_code == 200:
+                    for line in cs_resp.text.splitlines():
+                        if gz_name in line or cs_name.endswith(".sha256"):
+                            m_hash = re.search(r"\b([a-fA-F0-9]{64})\b", line)
+                            if m_hash:
+                                expected_sha256 = m_hash.group(1).lower()
+                                break
+                    if expected_sha256:
+                        break
+            except requests.RequestException:
+                continue
 
     return tag, dl_url, expected_sha256
 

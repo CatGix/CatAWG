@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import yaml
 
-from config_builder.models import AppConfig, RoutingMode, RuleType, StreamType, TunnelProfile
+from config_builder.models import AppConfig, RoutingMode, RoutingRule, RuleType, StreamType, TunnelProfile
 from config_builder.presets import (
     EXTERNAL_VPN_CLIENT_PROCESSES,
     EXTERNAL_VPN_PATH_REGEXES,
@@ -166,19 +167,26 @@ def _derive_tun_dns_ip(fake_ip_range: str) -> str:
     return "198.19.0.2"
 
 
-def _append_custom_rules(rules: list[str], app_config: AppConfig, direct_target: str) -> None:
+def _is_valid_ipv4(ip_str: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip_str.strip()).version == 4
+    except ValueError:
+        return False
+
+
+def _append_custom_rules(rules: list[str], effective_rules: list[RoutingRule], direct_target: str) -> None:
     """Append enabled user custom rules (process rules first, then domain/CIDR rules)."""
-    effective = app_config.effective_rules
-    for rule in effective:
+    for rule in effective_rules:
         if rule.enabled and rule.rule_type == RuleType.PROCESS_NAME:
             target_name = _map_target(rule.target, direct_target)
             rules.append(f"PROCESS-NAME,{rule.value},{target_name}")
 
-    for rule in effective:
+    for rule in effective_rules:
         if rule.enabled and rule.rule_type != RuleType.PROCESS_NAME:
             target_name = _map_target(rule.target, direct_target)
             if rule.rule_type == RuleType.IP_CIDR:
-                rules.append(f"IP-CIDR,{rule.value},{target_name},no-resolve")
+                prefix = "IP-CIDR6" if ":" in rule.value else "IP-CIDR"
+                rules.append(f"{prefix},{rule.value},{target_name},no-resolve")
             else:
                 rules.append(f"{rule.rule_type.value},{rule.value},{target_name}")
 
@@ -197,6 +205,7 @@ def generate_mihomo_config(
     api_port_override: Optional[int] = None,
     mixed_port_override: Optional[int] = None,
     tun_route_addresses: Optional[list[str]] = None,
+    render_yaml: bool = True,
 ) -> GeneratedConfigResult:
     """Build a loop-free, zero-DNS-leak Mihomo config for 3 operating modes.
 
@@ -301,8 +310,9 @@ def generate_mihomo_config(
     )
     direct_doh_ns = [f"{url}#{direct_target}" for url in GOOGLE_CLOUDFLARE_DOH]
 
+    effective_rules = app_config.effective_rules
     vpn_domain_rules = [
-        r for r in app_config.effective_rules
+        r for r in effective_rules
         if r.enabled
         and r.target in (StreamType.TUNNEL_1, StreamType.TUNNEL_2)
         and r.rule_type in (RuleType.DOMAIN, RuleType.DOMAIN_SUFFIX)
@@ -317,6 +327,7 @@ def generate_mihomo_config(
             str(srv).strip()
             for srv in (external_vpn_dns or [])
             if str(srv).strip()
+            and _is_valid_ipv4(str(srv).strip())
             and not str(srv).strip().startswith("127.")
             and not str(srv).strip().startswith(fake_ip_prefix_prefix)
         ]
@@ -383,18 +394,18 @@ def generate_mihomo_config(
     # Build rules strictly according to the selected RoutingMode
     rules: list[str] = []
 
-    # Layer 0: Unconditional Anti-Loop (VPN server IPs/domains + VPN client .exe + LAN)
+    # Layer 0: Unconditional Anti-Loop (VPN server IPs/domains + LAN first for fast short-circuit + VPN client procs)
     rules.extend(antiloop_rules)
     if all_dns_via_amnezia or use_amnezia_dns_policy:
         for ip in amnezia_upstream_dns_ips:
             rules.append(f"IP-CIDR,{ip}/32,{StreamType.TUNNEL_1.value},no-resolve")
         rules.append(f"IP-CIDR,100.64.0.0/10,{StreamType.TUNNEL_1.value},no-resolve")
+    for subnet in PRIVATE_SUBNETS:
+        rules.append(f"IP-CIDR,{subnet},{direct_target},no-resolve")
     for proc_name in EXTERNAL_VPN_CLIENT_PROCESSES:
         rules.append(f"PROCESS-NAME,{proc_name},{direct_target}")
     for path_rx in EXTERNAL_VPN_PATH_REGEXES:
         rules.append(f"PROCESS-PATH-REGEX,{path_rx},{direct_target}")
-    for subnet in PRIVATE_SUBNETS:
-        rules.append(f"IP-CIDR,{subnet},{direct_target},no-resolve")
 
     # Layer 0.5: Block third-party browser DoH/DoT in Mode 1 & Mode 2 when enabled
     if app_config.block_browser_doh and mode != RoutingMode.ALL_DIRECT:
@@ -402,11 +413,11 @@ def generate_mihomo_config(
 
     if mode == RoutingMode.ALL_DIRECT:
         # Mode 3: User custom exceptions first, then all remaining traffic strictly through physical NIC (RU / Direct)
-        _append_custom_rules(rules, app_config, direct_target)
+        _append_custom_rules(rules, effective_rules, direct_target)
         rules.append(f"MATCH,{direct_target}")
     elif mode == RoutingMode.ALL_VPN:
         # Mode 2: User custom exceptions first, then all traffic through intercepted AmneziaVPN
-        _append_custom_rules(rules, app_config, direct_target)
+        _append_custom_rules(rules, effective_rules, direct_target)
         if t1_ready:
             rules.append(f"MATCH,{StreamType.TUNNEL_1.value}")
         else:
@@ -424,7 +435,7 @@ def generate_mihomo_config(
             rules.extend(build_ai_vpn_rules(vpn_target=ai_target, has_geodata=has_geodata))
 
         # 2. User custom overrides
-        _append_custom_rules(rules, app_config, direct_target)
+        _append_custom_rules(rules, effective_rules, direct_target)
 
         # 3. Built-in RU sites, banks & government services -> DIRECT-PHYSICAL
         rules.extend(build_ru_preset_rules(has_geodata=has_geodata, direct_target=direct_target))
@@ -498,16 +509,25 @@ def generate_mihomo_config(
     effective_api_port = int(api_port_override or app_config.api_port)
     effective_mixed_port = int(mixed_port_override or app_config.mixed_port)
     override_dest = bool(app_config.sniffer_override_destination)
+    allow_lan = bool(getattr(app_config, "allow_lan", False))
+    has_custom_process_rules = any(
+        r.enabled and r.rule_type == RuleType.PROCESS_NAME for r in effective_rules
+    )
+    find_process_mode = (
+        "off"
+        if (mode == RoutingMode.ALL_DIRECT and not has_custom_process_rules)
+        else "strict"
+    )
     cfg: dict[str, Any] = {
         "mixed-port": effective_mixed_port,
-        "allow-lan": True,
-        "bind-address": "*",
+        "allow-lan": allow_lan,
+        "bind-address": "*" if allow_lan else "127.0.0.1",
         "mode": "rule",
         "log-level": "info",
         "ipv6": False,
         "unified-delay": True,
         "tcp-concurrent": bool(app_config.tcp_concurrent),
-        "find-process-mode": "strict",
+        "find-process-mode": find_process_mode,
         "geodata-mode": bool(has_geodata),
         "external-controller": f"127.0.0.1:{effective_api_port}",
         "secret": api_secret,
@@ -535,12 +555,16 @@ def generate_mihomo_config(
     if physical_interface:
         cfg["interface-name"] = physical_interface
 
-    yaml_text = yaml.safe_dump(
-        cfg,
-        allow_unicode=True,
-        sort_keys=False,
-        default_flow_style=False,
-        width=120,
+    yaml_text = (
+        yaml.safe_dump(
+            cfg,
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+            width=120,
+        )
+        if render_yaml
+        else ""
     )
 
     return GeneratedConfigResult(

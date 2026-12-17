@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+try:
+    import grp
+except ImportError:  # Windows test environments
+    grp = None  # type: ignore[assignment]
 import json
 import os
+import re
+import selectors
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -14,6 +21,73 @@ from pathlib import Path
 from typing import Any, Optional
 
 HELPER_SOCKET_PATH = "/var/run/catawg_helper.sock"
+MAX_IPC_PAYLOAD_BYTES = 64 * 1024
+_SAFE_TUN_RE = re.compile(r"^utun[0-9]{1,3}$")
+
+
+def _allowed_binary_roots() -> tuple[Path, ...]:
+    roots = [
+        Path("/Applications/CatAWG.app").resolve(),
+        Path("/Library/Application Support/CatAWG/bin").resolve(),
+    ]
+    if not getattr(sys, "frozen", False):
+        roots.append(Path(__file__).resolve().parent.parent)
+    return tuple(roots)
+
+
+def _validate_trusted_mihomo_bin(raw_path: str) -> Path:
+    candidate = Path(str(raw_path or "")).resolve(strict=True)
+    if candidate.name != "mihomo" or not candidate.is_file():
+        raise PermissionError("Разрешён запуск только доверенного бинарника mihomo.")
+    allowed_roots = _allowed_binary_roots()
+    if not any(root in candidate.parents for root in allowed_roots):
+        raise PermissionError(f"Недоверенный путь к бинарнику mihomo: {candidate}")
+    if getattr(sys, "frozen", False) and os.geteuid() == 0:
+        st = candidate.stat()
+        if st.st_uid != 0 or (st.st_mode & 0o022):
+            raise PermissionError("Бинарник mihomo должен принадлежать root и быть защищён от записи.")
+    return candidate
+
+
+def _validate_safe_session_path(raw_path: str, expected_name: str, must_exist: bool = False) -> Path:
+    p = Path(str(raw_path or ""))
+    if not str(p).strip() or p.is_symlink():
+        raise PermissionError(f"Некорректный или символьный путь: {raw_path}")
+    resolved = p.resolve(strict=must_exist)
+    if expected_name and resolved.name != expected_name:
+        raise PermissionError(f"Ожидалось имя файла/каталога {expected_name}, получено {resolved.name}")
+    # Prevent writing to system directories
+    for forbidden in ("/etc", "/System", "/usr", "/bin", "/sbin", "/Library/LaunchDaemons", "/Library/LaunchAgents"):
+        fp = Path(forbidden)
+        if resolved == fp or fp in resolved.parents:
+            raise PermissionError(f"Запрещённый системный путь: {resolved}")
+    return resolved
+
+
+def _open_log_nofollow(log_file: Path):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(log_file), flags, 0o644)
+    return os.fdopen(fd, "w", encoding="utf-8", buffering=1)
+
+
+def _recv_json_line(sock: socket.socket) -> Optional[dict[str, Any]]:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        data = sock.recv(16384)
+        if not data:
+            break
+        total += len(data)
+        if total > MAX_IPC_PAYLOAD_BYTES:
+            raise ValueError("Превышен максимальный размер IPC-сообщения.")
+        chunks.append(data)
+        if b"\n" in data:
+            break
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    parsed = json.loads(raw.splitlines()[0])
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -67,7 +141,7 @@ class _ManagedMihomoSession:
         self._parent_pid: int = 0
         self._route_params: dict[str, Any] = {}
         self._routes_modified: bool = False
-        self._stop_watchdog = threading.Event()
+        self._watchdog_stop: Optional[threading.Event] = None
 
     @property
     def is_running(self) -> bool:
@@ -81,7 +155,10 @@ class _ManagedMihomoSession:
 
             data_dir = str(session.get("data_dir") or "").strip()
             if data_dir:
-                os.environ["CATAWG_DATA_DIR"] = data_dir
+                safe_data_dir = _validate_safe_session_path(data_dir, expected_name="")
+                if safe_data_dir.name not in ("CatAWG", "data"):
+                    raise PermissionError(f"Недоверенный каталог данных: {safe_data_dir}")
+                os.environ["CATAWG_DATA_DIR"] = str(safe_data_dir)
 
             from core.api_client import MihomoApiClient
             from network.interface_detector import is_tun_adapter_present
@@ -93,20 +170,27 @@ class _ManagedMihomoSession:
             )
 
             self._parent_pid = int(session.get("parent_pid") or 0)
-            mihomo_bin = Path(str(session["mihomo_bin"]))
-            home_dir = Path(str(session["home_dir"]))
-            config_path = Path(str(session["config_path"]))
-            log_file = Path(str(session.get("log_file") or (home_dir / "supervisor" / "mihomo.log")))
+            mihomo_bin = _validate_trusted_mihomo_bin(str(session.get("mihomo_bin") or ""))
+            home_dir = _validate_safe_session_path(str(session.get("home_dir") or ""), expected_name="mihomo_home", must_exist=True)
+            config_path = _validate_safe_session_path(str(session.get("config_path") or ""), expected_name="runtime_config.yaml", must_exist=True)
+            if home_dir not in config_path.parents:
+                raise PermissionError("runtime_config.yaml должен находиться внутри mihomo_home.")
+            raw_log = str(session.get("log_file") or (home_dir / "supervisor" / "mihomo.log"))
+            log_file = _validate_safe_session_path(raw_log, expected_name="mihomo.log", must_exist=False)
+            if home_dir not in log_file.parents:
+                raise PermissionError("mihomo.log должен находиться внутри mihomo_home.")
             log_file.parent.mkdir(parents=True, exist_ok=True)
             self._log_file = log_file
 
-            if not mihomo_bin.is_file():
-                return {"ok": False, "error": f"Не найден бинарник mihomo: {mihomo_bin}"}
-            if not config_path.is_file():
-                return {"ok": False, "error": f"Не найден конфиг Mihomo: {config_path}"}
+            raw_tun = str(session.get("tun_device") or "utun19").strip()
+            if not _SAFE_TUN_RE.match(raw_tun):
+                raise ValueError(f"Некорректное имя TUN-устройства: {raw_tun}")
+            self._tun_device = raw_tun
 
-            self._tun_device = str(session.get("tun_device") or "utun19")
-            self._api_port = int(session.get("api_port") or 9090)
+            api_port = int(session.get("api_port") or 9090)
+            if not (1024 <= api_port <= 65535):
+                raise ValueError(f"Некорректный порт API: {api_port}")
+            self._api_port = api_port
             self._api_secret = str(session.get("api_secret") or "")
             self._route_params = dict(session.get("route_params") or {})
             rp = self._route_params
@@ -127,7 +211,7 @@ class _ManagedMihomoSession:
                     enforce_strong_host=bool(rp.get("enforce_strong_host", True)),
                 )
 
-                self._log_fp = open(log_file, "w", encoding="utf-8", buffering=1)
+                self._log_fp = _open_log_nofollow(log_file)
                 self._proc = subprocess.Popen(
                     [str(mihomo_bin), "-d", str(home_dir), "-f", str(config_path)],
                     cwd=str(home_dir),
@@ -181,13 +265,17 @@ class _ManagedMihomoSession:
                     smhnr_dns_shield=bool(rp.get("smhnr_dns_shield", True)),
                     enforce_strong_host=bool(rp.get("enforce_strong_host", True)),
                     tun_dns_ip=str(rp.get("tun_dns_ip") or "198.19.0.2"),
+                    tun_routes=rp.get("tun_routes") or [],
                 )
 
-                self._stop_watchdog.clear()
+                if self._watchdog_stop is not None:
+                    self._watchdog_stop.set()
+                session_stop_evt = threading.Event()
+                self._watchdog_stop = session_stop_evt
                 if self._parent_pid > 1:
                     threading.Thread(
                         target=self._watchdog_loop,
-                        args=(self._parent_pid,),
+                        args=(self._parent_pid, session_stop_evt),
                         daemon=True,
                     ).start()
 
@@ -229,12 +317,15 @@ class _ManagedMihomoSession:
                 smhnr_dns_shield=bool(rp.get("smhnr_dns_shield", True)),
                 enforce_strong_host=bool(rp.get("enforce_strong_host", True)),
                 tun_dns_ip=str(rp.get("tun_dns_ip") or "198.19.0.2"),
+                tun_routes=rp.get("tun_routes") or [],
             )
             return {"ok": True, "route_ok": ok_r, "route_msg": msg_r}
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
-            self._stop_watchdog.set()
+            if self._watchdog_stop is not None:
+                self._watchdog_stop.set()
+                self._watchdog_stop = None
             from core.api_client import MihomoApiClient
             from network.interface_detector import is_tun_adapter_present
             from network.route_guard import (
@@ -294,12 +385,11 @@ class _ManagedMihomoSession:
 
             return {"ok": True, "message": "Шлюз остановлен. Маршруты и DNS macOS восстановлены."}
 
-    def _watchdog_loop(self, watched_pid: int) -> None:
-        while not self._stop_watchdog.is_set():
+    def _watchdog_loop(self, watched_pid: int, stop_evt: threading.Event) -> None:
+        while not stop_evt.wait(2.0):
             if not _is_pid_alive(watched_pid):
                 self.stop()
                 return
-            time.sleep(0.4)
 
 
 def call_helper_daemon(payload: dict[str, Any], timeout: float = 15.0) -> Optional[dict[str, Any]]:
@@ -311,19 +401,8 @@ def call_helper_daemon(payload: dict[str, Any], timeout: float = 15.0) -> Option
             sock.settimeout(timeout)
             sock.connect(HELPER_SOCKET_PATH)
             sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-            chunks: list[bytes] = []
-            while True:
-                data = sock.recv(65536)
-                if not data:
-                    break
-                chunks.append(data)
-                if b"\n" in data:
-                    break
-            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-            if not raw:
-                return None
-            return json.loads(raw.splitlines()[0])
-    except OSError:
+            return _recv_json_line(sock)
+    except (OSError, ValueError):
         return None
 
 
@@ -336,8 +415,19 @@ def is_helper_daemon_available() -> bool:
     return False
 
 
+def _configure_socket_permissions(sock_path: str) -> None:
+    """Restrict helper socket to root:staff (0o660) so non-interactive system accounts cannot connect."""
+    try:
+        if grp is not None:
+            staff_gid = grp.getgrnam("staff").gr_gid
+            os.chown(sock_path, 0, staff_gid)
+        os.chmod(sock_path, 0o660)
+    except (KeyError, OSError, AttributeError):
+        os.chmod(sock_path, 0o660)
+
+
 def run_daemon() -> int:
-    """Root LaunchDaemon entry point (`--catawg-daemon`) serving `/var/run/catawg_helper.sock`."""
+    """Root LaunchDaemon entry point (`--catawg-daemon`) serving `/var/run/catawg_helper.sock` with zero idle wakeups."""
     sock_path = Path(HELPER_SOCKET_PATH)
     if sock_path.exists():
         try:
@@ -347,67 +437,80 @@ def run_daemon() -> int:
 
     manager = _ManagedMihomoSession()
     shutdown_evt = threading.Event()
+    wake_r, wake_w = socket.socketpair()
+    wake_r.setblocking(False)
+    wake_w.setblocking(False)
 
     def _on_sig(_signum: int, _frame: Any) -> None:
         shutdown_evt.set()
+        try:
+            wake_w.send(b"x")
+        except OSError:
+            pass
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(HELPER_SOCKET_PATH)
-    os.chmod(HELPER_SOCKET_PATH, 0o666)
+    _configure_socket_permissions(HELPER_SOCKET_PATH)
     server.listen(8)
-    server.settimeout(0.5)
+    server.setblocking(False)
+
+    sel = selectors.DefaultSelector()
+    sel.register(server, selectors.EVENT_READ, data="accept")
+    sel.register(wake_r, selectors.EVENT_READ, data="wake")
     print(f"CatAWG helper daemon listening on {HELPER_SOCKET_PATH} (pid={os.getpid()})", flush=True)
 
     try:
         while not shutdown_evt.is_set():
             try:
-                conn, _ = server.accept()
-            except socket.timeout:
+                events = sel.select()
+            except InterruptedError:
                 continue
-            except OSError:
-                break
-
-            with conn:
-                conn.settimeout(5.0)
-                try:
-                    chunks: list[bytes] = []
-                    while True:
-                        data = conn.recv(65536)
-                        if not data:
-                            break
-                        chunks.append(data)
-                        if b"\n" in data:
-                            break
-                    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-                    if not raw:
-                        continue
-                    req = json.loads(raw.splitlines()[0])
-                    action = str(req.get("action") or "").upper()
-                    if action == "PING":
-                        resp: dict[str, Any] = {"ok": True, "running": manager.is_running}
-                    elif action == "START":
-                        resp = manager.start(dict(req.get("session") or {}))
-                    elif action == "RELOAD_ROUTES":
-                        resp = manager.reload_routes(dict(req.get("route_params") or {}))
-                    elif action == "STOP":
-                        resp = manager.stop()
-                    else:
-                        resp = {"ok": False, "error": f"Unknown action: {action}"}
-                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
-                except Exception as exc:
+            for key, _mask in events:
+                if key.data == "wake":
                     try:
-                        conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                        wake_r.recv(64)
                     except OSError:
                         pass
+                    break
+                if key.data == "accept":
+                    try:
+                        conn, _ = server.accept()
+                    except OSError:
+                        continue
+                    with conn:
+                        conn.settimeout(5.0)
+                        try:
+                            req = _recv_json_line(conn)
+                            if not req:
+                                continue
+                            action = str(req.get("action") or "").upper()
+                            if action == "PING":
+                                resp: dict[str, Any] = {"ok": True, "running": manager.is_running}
+                            elif action == "START":
+                                resp = manager.start(dict(req.get("session") or {}))
+                            elif action == "RELOAD_ROUTES":
+                                resp = manager.reload_routes(dict(req.get("route_params") or {}))
+                            elif action == "STOP":
+                                resp = manager.stop()
+                            else:
+                                resp = {"ok": False, "error": f"Unknown action: {action}"}
+                            conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                        except Exception as exc:
+                            try:
+                                conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                            except OSError:
+                                pass
     finally:
+        sel.close()
         manager.stop()
-        try:
-            server.close()
-        except OSError:
-            pass
+        for s in (server, wake_r, wake_w):
+            try:
+                s.close()
+            except OSError:
+                pass
         try:
             sock_path.unlink(missing_ok=True)
         except OSError:
@@ -465,14 +568,17 @@ def run_supervisor(session_dir_str: str) -> int:
         ack_seq=last_ack_seq,
     )
 
+    last_cmd_mtime_ns = -1
     while not stop_requested.is_set():
         if parent_pid > 1 and not _is_pid_alive(parent_pid):
             break
         if not manager.is_running:
             _set_status("error", "Процесс Mihomo неожиданно завершился.")
             break
-        if cmd_file.is_file():
-            try:
+        try:
+            st_cmd = cmd_file.stat()
+            if st_cmd.st_mtime_ns != last_cmd_mtime_ns:
+                last_cmd_mtime_ns = st_cmd.st_mtime_ns
                 cmd = json.loads(cmd_file.read_text(encoding="utf-8"))
                 seq = int(cmd.get("seq") or 0)
                 action = str(cmd.get("action") or "").upper()
@@ -490,9 +596,11 @@ def run_supervisor(session_dir_str: str) -> int:
                             route_msg=str(r_res.get("route_msg") or ""),
                             ack_seq=last_ack_seq,
                         )
-            except Exception:
-                pass
-        time.sleep(0.18)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+        stop_requested.wait(0.5)
 
     manager.stop()
     _set_status("stopped", "Шлюз остановлен. Маршруты и DNS macOS восстановлены.")

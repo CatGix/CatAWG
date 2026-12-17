@@ -53,6 +53,7 @@ class SingleInstanceGuard:
     def __init__(self, mutex_name: str = "Global\\CatAWGGatewaySingletonMutex") -> None:
         self._mutex_name = mutex_name
         self._handle: Optional[int] = None
+        self._kernel32 = None
         self.already_running = False
 
     def acquire(self) -> bool:
@@ -60,21 +61,25 @@ class SingleInstanceGuard:
         if sys.platform != "win32":
             return True
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
         kernel32.CreateMutexW.restype = ctypes.c_void_p
-        kernel32.GetLastError.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        self._kernel32 = kernel32
 
         handle = kernel32.CreateMutexW(None, False, self._mutex_name)
-        last_error = kernel32.GetLastError()
-        self._handle = handle
+        last_error = ctypes.get_last_error()
         if last_error == ERROR_ALREADY_EXISTS:
+            if handle:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
             self.already_running = True
             return False
+        self._handle = handle
         return bool(handle)
 
     def release(self) -> None:
         """Release mutex handle."""
-        if sys.platform == "win32" and self._handle:
-            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+        if sys.platform == "win32" and self._handle and self._kernel32 is not None:
+            self._kernel32.CloseHandle(ctypes.c_void_p(self._handle))
             self._handle = None

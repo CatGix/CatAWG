@@ -6,7 +6,7 @@ from collections import deque
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,10 +29,29 @@ from ui.widgets.flow_layout import FlowLayout
 from utils.i18n import get_language
 
 
+class _RouteTestWorker(QThread):
+    """Runs test_route (including optional DNS resolution) off the GUI thread."""
+
+    result_ready = Signal(object)  # RouteTestResult
+    error_occurred = Signal(str)
+
+    def __init__(self, kwargs: dict[str, object], parent=None) -> None:
+        super().__init__(parent)
+        self._kwargs = kwargs
+
+    def run(self) -> None:
+        try:
+            res = test_route(**self._kwargs)  # type: ignore[arg-type]
+            self.result_ready.emit(res)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+
 class DiagnosticsPage(QWidget):
     """Provides interactive route inspection and live color-coded Mihomo core logs (batched at 140ms)."""
 
     preview_config_requested = Signal()
+    log_recording_toggled = Signal(bool)  # True = recording active, False = paused
 
     def __init__(self, config: AppConfig, palette: ThemePalette, parent=None) -> None:
         super().__init__(parent)
@@ -53,6 +72,8 @@ class DiagnosticsPage(QWidget):
         self._dirty_while_hidden = False
         self._active_level_filter = "ALL"
         self._last_route_result: Optional[RouteTestResult] = None
+        self._route_worker: Optional[_RouteTestWorker] = None
+        self._fmt_cache: dict[str, QTextCharFormat] = {}
 
         self._flush_timer = QTimer(self)
         self._flush_timer.setSingleShot(True)
@@ -245,6 +266,7 @@ class DiagnosticsPage(QWidget):
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
+        self._fmt_cache = self._build_color_format_cache()
         self._refresh_filter_buttons()
         self._refresh_pause_button()
         if self._last_route_result is not None and self._result_frame.isVisible():
@@ -276,22 +298,40 @@ class DiagnosticsPage(QWidget):
         query = self._query_input.text().strip()
         if not query:
             return
-        try:
-            res = test_route(
-                raw_query=query,
-                app_config=self._config,
-                physical_interface=self._physical_interface,
-                gateway_running=self._gateway_running,
-                external_vpn_interface=self._external_vpn_interface,
-                external_vpn_host_cidrs=self._external_vpn_host_cidrs,
-                external_vpn_dns=self._external_vpn_dns,
-                has_geodata=self._has_geodata,
-            )
-            self._last_route_result = res
-            self._display_route_result(res)
-        except Exception as exc:
-            title = "Route Check" if get_language() == "en" else "Проверка маршрута"
-            QMessageBox.warning(self, title, str(exc))
+        if self._route_worker is not None and self._route_worker.isRunning():
+            return
+        self._test_btn.setEnabled(False)
+        worker = _RouteTestWorker(
+            {
+                "raw_query": query,
+                "app_config": self._config,
+                "physical_interface": self._physical_interface,
+                "gateway_running": self._gateway_running,
+                "external_vpn_interface": self._external_vpn_interface,
+                "external_vpn_host_cidrs": list(self._external_vpn_host_cidrs),
+                "external_vpn_dns": list(self._external_vpn_dns),
+                "has_geodata": self._has_geodata,
+            },
+            parent=self,
+        )
+        worker.result_ready.connect(self._on_route_test_result)
+        worker.error_occurred.connect(self._on_route_test_error)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_route_worker_finished)
+        self._route_worker = worker
+        worker.start()
+
+    def _on_route_worker_finished(self) -> None:
+        self._route_worker = None
+        self._test_btn.setEnabled(True)
+
+    def _on_route_test_result(self, res: RouteTestResult) -> None:
+        self._last_route_result = res
+        self._display_route_result(res)
+
+    def _on_route_test_error(self, err: str) -> None:
+        title = "Route Check" if get_language() == "en" else "Проверка маршрута"
+        QMessageBox.warning(self, title, err)
 
     def _display_route_result(self, res: RouteTestResult) -> None:
         en = get_language() == "en"
@@ -357,9 +397,14 @@ class DiagnosticsPage(QWidget):
                     f"border: 1px solid {p.border}; border-radius: 7px; padding: 0 10px;"
                 )
 
+    @property
+    def logs_recording_enabled(self) -> bool:
+        return not self._logs_paused
+
     def _on_pause_toggled(self, paused: bool) -> None:
         self._logs_paused = bool(paused)
         self._refresh_pause_button()
+        self.log_recording_toggled.emit(not self._logs_paused)
 
     def _refresh_pause_button(self) -> None:
         en = get_language() == "en"
@@ -410,7 +455,7 @@ class DiagnosticsPage(QWidget):
             return False
         return True
 
-    def _color_format_cache(self) -> dict[str, QTextCharFormat]:
+    def _build_color_format_cache(self) -> dict[str, QTextCharFormat]:
         p = self._palette
         mapping = {
             "ERROR": p.danger,
@@ -431,7 +476,7 @@ class DiagnosticsPage(QWidget):
             return
         batch = self._pending_batch
         self._pending_batch = []
-        fmts = self._color_format_cache()
+        fmts = self._fmt_cache or self._build_color_format_cache()
 
         cursor = self._log_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -450,7 +495,7 @@ class DiagnosticsPage(QWidget):
         self._log_view.setUpdatesEnabled(False)
         try:
             self._log_view.clear()
-            fmts = self._color_format_cache()
+            fmts = self._fmt_cache or self._build_color_format_cache()
             cursor = self._log_view.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
             cursor.beginEditBlock()

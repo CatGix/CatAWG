@@ -118,6 +118,7 @@ class GatewayEngine:
         self.last_config_result: Optional[GeneratedConfigResult] = None
         self.last_error: str = ""
         self._last_vpn_endpoint_cidrs: list[str] = []
+        self._last_tun_routes: list[str] = []
         self._cached_ext_vpn_dns: dict[tuple[str, str], list[str]] = {}
 
         self._home_dir = get_app_data_dir() / "mihomo_home"
@@ -260,13 +261,15 @@ class GatewayEngine:
         }
 
     def _build_runtime_config(self, app_config: AppConfig, has_geodata: bool) -> GeneratedConfigResult:
-        from network.interface_detector import compute_non_colliding_tun_routes, list_network_adapters
+        from network.interface_detector import _run_cmd, compute_non_colliding_tun_routes, list_network_adapters
 
         list_network_adapters(TUN_DEVICE_NAME, force_refresh=True)
         adapter = detect_active_physical_adapter(app_config.selected_interface)
         self.active_adapter = adapter
         physical_name = adapter.name if adapter else ""
         physical_dns = adapter.dns_servers if adapter else []
+
+        netstat_out = _run_cmd(["/usr/sbin/netstat", "-rn", "-f", "inet"]) if sys.platform == "darwin" else None
 
         ext_vpn: Optional[NetworkAdapterInfo] = None
         ext_host_cidrs: list[str] = []
@@ -279,7 +282,7 @@ class GatewayEngine:
                 elif cache_key in self._cached_ext_vpn_dns:
                     ext_vpn.dns_servers = list(self._cached_ext_vpn_dns[cache_key])
             if adapter and adapter.name:
-                ext_host_cidrs = detect_external_vpn_host_routes(adapter.name)
+                ext_host_cidrs = detect_external_vpn_host_routes(adapter.name, netstat_out=netstat_out)
             for ep in detect_vpn_process_endpoints():
                 if ep not in ext_host_cidrs:
                     ext_host_cidrs.append(ep)
@@ -287,11 +290,11 @@ class GatewayEngine:
         self._last_vpn_endpoint_cidrs = list(ext_host_cidrs)
 
         tun_routes = (
-            compute_non_colliding_tun_routes(TUN_DEVICE_NAME)
+            compute_non_colliding_tun_routes(TUN_DEVICE_NAME, netstat_out=netstat_out)
             if (sys.platform == "darwin" and app_config.intercept_external_vpn and app_config.use_split_slash1_routes)
             else None
         )
-        self._last_tun_routes: list[str] = list(tun_routes or [])
+        self._last_tun_routes = list(tun_routes or [])
 
         if adapter:
             self._emit_log(
@@ -341,6 +344,7 @@ class GatewayEngine:
             "smhnr_dns_shield": bool(app_config.smhnr_dns_shield),
             "enforce_strong_host": bool(app_config.enforce_strong_host),
             "tun_dns_ip": _derive_tun_dns_ip(app_config.fake_ip_range),
+            "tun_routes": list(self._last_tun_routes),
         }
 
     def _build_supervisor_command(self, session_dir: Path) -> str:
@@ -352,24 +356,45 @@ class GatewayEngine:
         return " ".join(shlex.quote(p) for p in parts) + " >/dev/null 2>&1 &"
 
     def _tail_supervisor_log(self, log_path: Path) -> None:
-        pos = 0
-        while not self._log_tail_stop.is_set():
-            try:
-                if log_path.is_file():
-                    with log_path.open("r", encoding="utf-8", errors="replace") as fp:
-                        fp.seek(pos)
-                        for line in fp:
-                            cleaned = line.strip()
-                            if cleaned:
-                                low = cleaned.lower()
-                                if "level=error" in low or "level=fatal" in low or (
-                                    "fatal" in low and "level=warning" not in low
-                                ):
-                                    self._emit_log("ERROR", f"[mihomo] {cleaned}")
-                        pos = fp.tell()
-            except Exception:
-                pass
-            time.sleep(0.5)
+        """Low-overhead log tail keeping a single open descriptor and checking file growth before reading."""
+        fp = None
+        last_ino = -1
+        try:
+            while not self._log_tail_stop.wait(1.2):
+                try:
+                    st = log_path.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+                if fp is None or st.st_ino != last_ino:
+                    if fp is not None:
+                        try:
+                            fp.close()
+                        except OSError:
+                            pass
+                    try:
+                        fp = log_path.open("r", encoding="utf-8", errors="replace")
+                        last_ino = st.st_ino
+                    except OSError:
+                        fp = None
+                        continue
+                if st.st_size <= fp.tell():
+                    continue
+                for line in fp:
+                    cleaned = line.strip()
+                    if cleaned:
+                        low = cleaned.lower()
+                        if "level=error" in low or "level=fatal" in low or (
+                            "fatal" in low and "level=warning" not in low
+                        ):
+                            self._emit_log("ERROR", f"[mihomo] {cleaned}")
+        finally:
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
 
     def _send_supervisor_cmd(self, action: str, extra: Optional[dict[str, Any]] = None) -> int:
         self._cmd_seq += 1
@@ -624,6 +649,7 @@ class GatewayEngine:
                         smhnr_dns_shield=rp["smhnr_dns_shield"],
                         enforce_strong_host=rp["enforce_strong_host"],
                         tun_dns_ip=rp["tun_dns_ip"],
+                        tun_routes=rp["tun_routes"],
                     )
                     if msg_m:
                         self._emit_log("INFO" if ok_m else "WARNING", msg_m)
@@ -762,6 +788,7 @@ class GatewayEngine:
                     smhnr_dns_shield=rp["smhnr_dns_shield"],
                     enforce_strong_host=rp["enforce_strong_host"],
                     tun_dns_ip=rp["tun_dns_ip"],
+                    tun_routes=rp["tun_routes"],
                 )
                 self.api_client.close_all_connections()
                 if msg_m:

@@ -140,7 +140,7 @@ def test_route(
         if resolve_dns or has_custom_cidr:
             resolved_ips = _resolve_ips_quick(normalized)
 
-    # Generate the exact runtime config Mihomo uses — single source of truth!
+    # Generate the exact runtime config Mihomo uses — single source of truth (skip YAML dump for speed)!
     gen = generate_mihomo_config(
         app_config=app_config,
         physical_interface=physical_interface,
@@ -149,6 +149,7 @@ def test_route(
         external_vpn_interface=external_vpn_interface,
         external_vpn_host_cidrs=external_vpn_host_cidrs,
         external_vpn_dns=external_vpn_dns,
+        render_yaml=False,
     )
     cfg_dict = gen.config_dict
     rules_list: list[str] = cfg_dict.get("rules") or []
@@ -271,7 +272,7 @@ def test_route(
             except re.error:
                 continue
 
-        elif rtype == "IP-CIDR" and not is_exe:
+        elif rtype in ("IP-CIDR", "IP-CIDR6") and not is_exe:
             check_ips = [normalized] if is_ip else resolved_ips
             for candidate_ip in check_ips:
                 if _ip_in_cidr(candidate_ip, rval):

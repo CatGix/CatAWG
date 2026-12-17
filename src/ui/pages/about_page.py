@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QLinearGradient,
@@ -16,7 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 
-from ui.theme import ThemePalette
+from ui.theme import ThemePalette, paint_paw_emblem
 from utils.i18n import tr
 
 
@@ -27,16 +27,39 @@ class BigCatLogoWidget(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._time = 0.0
+        self._win_filter_installed = False
         self.setFixedSize(270, 270)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(40)  # 25 FPS ONLY while About page is actually visible
+        self._timer.setInterval(50)  # 20 FPS ONLY while About page is visible AND window is focused
         self._timer.timeout.connect(self._on_tick)
+
+    def _sync_timer(self) -> None:
+        win = self.window()
+        win_active = bool(win is not None and win.isActiveWindow() and not win.isMinimized())
+        if self.isVisible() and win_active:
+            if not self._timer.isActive():
+                self._timer.start()
+        elif self._timer.isActive():
+            self._timer.stop()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.window() and event.type() in (
+            QEvent.Type.WindowActivate,
+            QEvent.Type.WindowDeactivate,
+            QEvent.Type.WindowStateChange,
+        ):
+            self._sync_timer()
+        return super().eventFilter(watched, event)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if not self.window().isMinimized() and not self._timer.isActive():
-            self._timer.start()
+        if not self._win_filter_installed:
+            win = self.window()
+            if win is not None and win is not self:
+                win.installEventFilter(self)
+                self._win_filter_installed = True
+        self._sync_timer()
 
     def hideEvent(self, event) -> None:
         self._timer.stop()
@@ -47,10 +70,11 @@ class BigCatLogoWidget(QWidget):
         self.update()
 
     def _on_tick(self) -> None:
-        if not self.isVisible() or self.window().isMinimized():
+        win = self.window()
+        if not self.isVisible() or (win is not None and (win.isMinimized() or not win.isActiveWindow())):
             self._timer.stop()
             return
-        self._time += 0.04
+        self._time += 0.05
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -280,8 +304,6 @@ class BigCatLogoWidget(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(15, 23, 42, 135))
         painter.drawEllipse(QPointF(pcx, pcy), pr + 1.15, pr + 1.15)
-        from ui.theme import paint_paw_emblem
-
         paint_paw_emblem(painter, QPointF(pcx, pcy), pr * 0.92)
 
         painter.restore()

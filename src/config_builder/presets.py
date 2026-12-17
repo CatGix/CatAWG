@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 # Private / link-local / loopback subnets excluded from VPN tunneling.
 # NOTE: 100.64.0.0/10 (CGNAT) is intentionally NOT here because AmneziaVPN / WireGuard
 # uses 100.64.0.0/10 for its own tunnel IP (e.g. 100.81.x.x) and internal SmartDNS (100.64.0.1)!
@@ -160,17 +162,20 @@ BROWSER_DOH_BLOCK_DOMAINS: list[str] = [
     "dns.nextdns.io",
 ]
 
-# Desktop AI client executables forced strictly through AmneziaVPN in Mode 1
-AI_VPN_PROCESSES: list[str] = [
+# Desktop AI client executables forced strictly through AmneziaVPN in Mode 1 (OS-filtered for lower rule overhead)
+_AI_VPN_PROCESSES_WIN: list[str] = [
     "ChatGPT.exe",
     "Gemini.exe",
     "Claude.exe",
     "Cursor.exe",
+]
+_AI_VPN_PROCESSES_MAC: list[str] = [
     "ChatGPT",
     "Gemini",
     "Claude",
     "Cursor",
 ]
+AI_VPN_PROCESSES: list[str] = _AI_VPN_PROCESSES_MAC if sys.platform == "darwin" else _AI_VPN_PROCESSES_WIN
 
 
 def build_doh_block_rules() -> list[str]:
@@ -191,8 +196,8 @@ def build_ai_vpn_rules(vpn_target: str = "TUNNEL-1", has_geodata: bool = True) -
     return rules
 
 
-# External VPN client executables that MUST bypass CatAWG directly to the physical adapter (Anti-Loop).
-EXTERNAL_VPN_CLIENT_PROCESSES: list[str] = [
+# External VPN client executables that MUST bypass CatAWG directly to the physical adapter (Anti-Loop, OS-filtered).
+_EXTERNAL_VPN_PROCESSES_WIN: list[str] = [
     "AmneziaVPN.exe",
     "AmneziaVPN-service.exe",
     "AmneziaWG.exe",
@@ -215,7 +220,8 @@ EXTERNAL_VPN_CLIENT_PROCESSES: list[str] = [
     "ck-client.exe",
     "ss-local.exe",
     "sslocal.exe",
-    # macOS native VPN client binaries
+]
+_EXTERNAL_VPN_PROCESSES_MAC: list[str] = [
     "AmneziaVPN",
     "AmneziaVPN-service",
     "AmneziaWG",
@@ -237,6 +243,9 @@ EXTERNAL_VPN_CLIENT_PROCESSES: list[str] = [
     "sslocal",
     "Happ",
 ]
+EXTERNAL_VPN_CLIENT_PROCESSES: list[str] = (
+    _EXTERNAL_VPN_PROCESSES_MAC if sys.platform == "darwin" else _EXTERNAL_VPN_PROCESSES_WIN
+)
 
 # Full executable path regexes for VPN suites whose helper binaries live inside their install directory
 EXTERNAL_VPN_PATH_REGEXES: list[str] = [

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePol
 from config_builder.models import StreamType
 from ui.theme import ThemePalette
 from utils.formatting import format_latency, format_speed
+from utils.i18n import get_language
 
 
 def _format_speed_bits(bytes_per_sec: float, en: bool = False) -> str:
@@ -38,6 +39,9 @@ class StreamCard(QFrame):
         self._use_bits: bool = False
         self._last_rx_bps: float = 0.0
         self._last_tx_bps: float = 0.0
+        self._last_dl_text: str = "0 B/s"
+        self._last_ul_text: str = "0 B/s"
+        self._last_conn_text: str = "Соединений: 0"
         self.setObjectName("Card")
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -136,7 +140,6 @@ class StreamCard(QFrame):
         self.retranslate_ui()
 
     def retranslate_ui(self) -> None:
-        from utils.i18n import get_language
         en = get_language() == "en"
         titles = {
             StreamType.DIRECT: "Direct Internet (RU)" if en else "Прямой интернет (RU)",
@@ -146,9 +149,9 @@ class StreamCard(QFrame):
         self._title.setText(titles[self.stream])
         self._dl_cap.setText("↓ Download" if en else "↓ Скачивание")
         self._ul_cap.setText("↑ Upload" if en else "↑ Отдача")
-        self._conn_label.setText(
-            f"Connections: {self._conn_count}" if en else f"Соединений: {self._conn_count}"
-        )
+        conn_txt = f"Connections: {self._conn_count}" if en else f"Соединений: {self._conn_count}"
+        self._last_conn_text = conn_txt
+        self._conn_label.setText(conn_txt)
         self._latency_btn.setToolTip(
             "Click to measure ping" if en else "Нажмите, чтобы проверить пинг"
         )
@@ -170,14 +173,19 @@ class StreamCard(QFrame):
         self._refresh_speeds()
 
     def _refresh_speeds(self) -> None:
-        from utils.i18n import get_language
         en = get_language() == "en"
         if self._use_bits:
-            self._dl_val.setText(_format_speed_bits(self._last_rx_bps, en=en))
-            self._ul_val.setText(_format_speed_bits(self._last_tx_bps, en=en))
+            dl_txt = _format_speed_bits(self._last_rx_bps, en=en)
+            ul_txt = _format_speed_bits(self._last_tx_bps, en=en)
         else:
-            self._dl_val.setText(format_speed(self._last_rx_bps))
-            self._ul_val.setText(format_speed(self._last_tx_bps))
+            dl_txt = format_speed(self._last_rx_bps)
+            ul_txt = format_speed(self._last_tx_bps)
+        if dl_txt != self._last_dl_text:
+            self._last_dl_text = dl_txt
+            self._dl_val.setText(dl_txt)
+        if ul_txt != self._last_ul_text:
+            self._last_ul_text = ul_txt
+            self._ul_val.setText(ul_txt)
 
     def _stream_colors(self) -> tuple[str, str]:
         p = self._palette
@@ -201,13 +209,15 @@ class StreamCard(QFrame):
         self._role_label.setText(role_hint)
 
     def set_traffic(self, rx_bps: float, tx_bps: float, connections: int) -> None:
-        from utils.i18n import get_language
         en = get_language() == "en"
         self._conn_count = connections
         self._last_rx_bps = rx_bps
         self._last_tx_bps = tx_bps
         self._refresh_speeds()
-        self._conn_label.setText(f"Connections: {connections}" if en else f"Соединений: {connections}")
+        conn_txt = f"Connections: {connections}" if en else f"Соединений: {connections}"
+        if conn_txt != self._last_conn_text:
+            self._last_conn_text = conn_txt
+            self._conn_label.setText(conn_txt)
 
     def set_latency_probing(self) -> None:
         p = self._palette
@@ -230,7 +240,6 @@ class StreamCard(QFrame):
         else:
             fg, bg = p.danger, p.danger_bg
 
-        from utils.i18n import get_language
         en = get_language() == "en"
         self._latency_btn.setText(
             f"⚡ {text}" if ms is not None else ("⚡ Ping" if en else "⚡ Пинг")

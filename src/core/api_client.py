@@ -9,6 +9,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from config_builder.generator import (
     DIRECT_PHYSICAL_PROXY_NAME,
@@ -24,21 +25,26 @@ _NO_PROXY = {"http": None, "https": None}
 
 
 class MihomoApiClient:
-    """Thread-safe REST client for Mihomo external-controller using per-thread HTTP sessions."""
+    """Thread-safe REST client for Mihomo external-controller using a shared bounded HTTP pool."""
 
     def __init__(self, port: int = 9090, secret: str = "") -> None:
         self._lock = threading.RLock()
         self.port = port
         self.secret = secret
-        self._tls = threading.local()
+        self._session = requests.Session()
+        self._session.trust_env = False  # Ignore HTTP_PROXY / HTTPS_PROXY env vars
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        self._session.mount("http://", adapter)
+        self._session.mount("https://", adapter)
 
     def _get_session(self) -> requests.Session:
-        sess = getattr(self._tls, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            sess.trust_env = False  # Ignore HTTP_PROXY / HTTPS_PROXY env vars
-            self._tls.session = sess
-        return sess
+        return self._session
+
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
     def _endpoint_and_headers(self) -> tuple[str, dict[str, str]]:
         with self._lock:

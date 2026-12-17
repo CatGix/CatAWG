@@ -2,12 +2,32 @@
 
 from __future__ import annotations
 
+import sys
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
 from utils.formatting import is_cidr, is_ip_address, normalize_cidr, normalize_process_name, sanitize_domain
+
+
+def _safe_int(val: Any, default: int, min_val: Optional[int] = None, max_val: Optional[int] = None) -> int:
+    try:
+        res = int(val)
+    except (TypeError, ValueError):
+        res = default
+    if min_val is not None:
+        res = max(min_val, res)
+    if max_val is not None:
+        res = min(max_val, res)
+    return res
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
 
 DEFAULT_GEOIP_URL = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
 DEFAULT_GEOSITE_URL = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
@@ -74,11 +94,22 @@ class RuleType(str, Enum):
 
     @property
     def label_ru(self) -> str:
+        app_ext = ".app" if sys.platform == "darwin" else ".exe"
         return {
             RuleType.DOMAIN_SUFFIX: "Домен + поддомены",
             RuleType.DOMAIN: "Точный домен",
             RuleType.IP_CIDR: "IP / Подсеть",
-            RuleType.PROCESS_NAME: "Программа (.app)",
+            RuleType.PROCESS_NAME: f"Программа ({app_ext})",
+        }[self]
+
+    @property
+    def label_en(self) -> str:
+        app_ext = ".app" if sys.platform == "darwin" else ".exe"
+        return {
+            RuleType.DOMAIN_SUFFIX: "Domain + subdomains",
+            RuleType.DOMAIN: "Exact domain",
+            RuleType.IP_CIDR: "IP / Subnet",
+            RuleType.PROCESS_NAME: f"Application ({app_ext})",
         }[self]
 
 
@@ -137,7 +168,8 @@ class RoutingRule:
 
     def to_mihomo_rule(self) -> str:
         if self.rule_type == RuleType.IP_CIDR:
-            return f"IP-CIDR,{self.value},{self.target.value},no-resolve"
+            prefix = "IP-CIDR6" if ":" in self.value else "IP-CIDR"
+            return f"{prefix},{self.value},{self.target.value},no-resolve"
         return f"{self.rule_type.value},{self.value},{self.target.value}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -314,6 +346,7 @@ class AppConfig:
     enforce_strong_host: bool = True
     use_split_slash1_routes: bool = True
     tcp_concurrent: bool = False
+    allow_lan: bool = False
     geoip_url: str = DEFAULT_GEOIP_URL
     geosite_url: str = DEFAULT_GEOSITE_URL
     last_core_check_ts: float = 0.0
@@ -376,6 +409,7 @@ class AppConfig:
             "enforce_strong_host": self.enforce_strong_host,
             "use_split_slash1_routes": self.use_split_slash1_routes,
             "tcp_concurrent": self.tcp_concurrent,
+            "allow_lan": self.allow_lan,
             "geoip_url": self.geoip_url,
             "geosite_url": self.geosite_url,
             "last_core_check_ts": self.last_core_check_ts,
@@ -421,7 +455,7 @@ class AppConfig:
             default_stream = StreamType.TUNNEL_1
 
         mtu_user_set = bool(data.get("tun_mtu_user_set", False))
-        raw_mtu = int(data.get("tun_mtu", 1500))
+        raw_mtu = _safe_int(data.get("tun_mtu", 1500), 1500, min_val=576, max_val=9000)
         if not mtu_user_set and raw_mtu == 1280:
             raw_mtu = 1500
 
@@ -437,10 +471,10 @@ class AppConfig:
             selected_interface=str(data.get("selected_interface", "AUTO")),
             intercept_external_vpn=bool(data.get("intercept_external_vpn", True)),
             external_vpn_adapter=str(data.get("external_vpn_adapter", "AUTO")),
-            auto_intercept_on_connect=False,
+            auto_intercept_on_connect=bool(data.get("auto_intercept_on_connect", False)),
             direct_dns_mode=str(data.get("direct_dns_mode", "google_cloudflare")),
-            api_port=int(data.get("api_port", 9090)),
-            mixed_port=int(data.get("mixed_port", 7897)),
+            api_port=_safe_int(data.get("api_port", 9090), 9090, min_val=1024, max_val=65535),
+            mixed_port=_safe_int(data.get("mixed_port", 7897), 7897, min_val=1024, max_val=65535),
             tun_mtu=raw_mtu,
             tun_mtu_user_set=mtu_user_set,
             tun_stack=str(data.get("tun_stack", "mixed")),
@@ -457,7 +491,8 @@ class AppConfig:
             enforce_strong_host=bool(data.get("enforce_strong_host", True)),
             use_split_slash1_routes=bool(data.get("use_split_slash1_routes", True)),
             tcp_concurrent=bool(data.get("tcp_concurrent", False)),
+            allow_lan=bool(data.get("allow_lan", False)),
             geoip_url=str(data.get("geoip_url", DEFAULT_GEOIP_URL) or DEFAULT_GEOIP_URL),
             geosite_url=str(data.get("geosite_url", DEFAULT_GEOSITE_URL) or DEFAULT_GEOSITE_URL),
-            last_core_check_ts=float(data.get("last_core_check_ts", 0.0) or 0.0),
+            last_core_check_ts=_safe_float(data.get("last_core_check_ts", 0.0), 0.0),
         )

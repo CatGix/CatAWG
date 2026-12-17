@@ -115,7 +115,8 @@ class TestCatAWGThreeModes(unittest.TestCase):
         rules = parsed["rules"]
         self.assertIn("DOMAIN-SUFFIX,chatgpt.com,REJECT", rules)
         self.assertIn("DOMAIN-SUFFIX,gemini.google.com,REJECT", rules)
-        self.assertIn("PROCESS-NAME,Gemini.exe,REJECT", rules)
+        gemini_proc = "Gemini" if sys.platform == "darwin" else "Gemini.exe"
+        self.assertIn(f"PROCESS-NAME,{gemini_proc},REJECT", rules)
         self.assertFalse(parsed["tun"]["strict-route"])
 
     def test_mode_2_all_vpn(self) -> None:
@@ -132,7 +133,8 @@ class TestCatAWGThreeModes(unittest.TestCase):
         parsed = yaml.safe_load(res.yaml_text)
         rules = parsed["rules"]
         self.assertNotIn(f"GEOSITE,category-ru,{DIRECT_PHYSICAL_PROXY_NAME}", rules)
-        self.assertIn(f"PROCESS-NAME,AmneziaVPN.exe,{DIRECT_PHYSICAL_PROXY_NAME}", rules)
+        amnezia_proc = "AmneziaVPN" if sys.platform == "darwin" else "AmneziaVPN.exe"
+        self.assertIn(f"PROCESS-NAME,{amnezia_proc},{DIRECT_PHYSICAL_PROXY_NAME}", rules)
         self.assertEqual(rules[-1], "MATCH,TUNNEL-1")
 
     def test_mode_3_all_direct_ru(self) -> None:
@@ -305,7 +307,8 @@ class TestCatAWGThreeModes(unittest.TestCase):
         self.assertNotIn("1.1.1.1:53", parsed["tun"]["dns-hijack"])
         self.assertIn("198.19.0.2:53", parsed["tun"]["dns-hijack"])
         self.assertIn(f"PROCESS-PATH-REGEX,(?i).*amneziavpn.*,{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
-        self.assertIn(f"PROCESS-NAME,xray.exe,{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
+        xray_proc = "xray" if sys.platform == "darwin" else "xray.exe"
+        self.assertIn(f"PROCESS-NAME,{xray_proc},{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
         self.assertIn(f"IP-CIDR,185.10.20.30/32,{DIRECT_PHYSICAL_PROXY_NAME},no-resolve", parsed["rules"])
 
     def test_v101_unified_route_tester_reject_and_antiloop(self) -> None:
@@ -433,7 +436,9 @@ class TestCatAWGThreeModes(unittest.TestCase):
             external_vpn_dns=["100.64.0.1"],
         )
         parsed = yaml.safe_load(res.yaml_text)
-        self.assertTrue(parsed["allow-lan"])
+        # Secure loopback binding by default (no open LAN proxy unless explicitly enabled)
+        self.assertFalse(parsed["allow-lan"])
+        self.assertEqual(parsed["bind-address"], "127.0.0.1")
         self.assertIn(f"PROCESS-NAME,bf6.exe,{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
         self.assertEqual(test_route("bf6.exe", cfg, "Ethernet 3", True, "AmneziaVPN").target_stream, StreamType.DIRECT)
 
@@ -597,6 +602,111 @@ class TestCatAWGThreeModes(unittest.TestCase):
             parsed_cf["dns"]["nameserver"],
             [f"{u}#{DIRECT_PHYSICAL_PROXY_NAME}" for u in GOOGLE_CLOUDFLARE_DOH],
         )
+
+    def test_prr_p0_p3_hardening_and_performance(self) -> None:
+        """Verify P0-P3 audit fixes: label_en, IP-CIDR6, IPv6 DNS filter, safe config load, stats rollup, ZipSlip/ZipBomb."""
+        import json
+        import tempfile
+        import time
+        import zipfile
+        from pathlib import Path
+
+        from core.state_store import StateStore
+        from core.traffic_stats import TrafficStatsStore
+        from core.updater_win import _safe_extract_zip
+
+        # 1. RuleType.label_en must exist for all rule types (fixes English Edit Rule crash)
+        for rt in RuleType:
+            self.assertTrue(bool(rt.label_ru))
+            self.assertTrue(bool(rt.label_en))
+
+        # 2. IPv6 rules emit IP-CIDR6 and IPv6 DNS servers do not break IPv4 /32 rules
+        ipv6_rule = RoutingRule(RuleType.IP_CIDR, "2001:db8::/32", StreamType.TUNNEL_1)
+        self.assertEqual(ipv6_rule.to_mihomo_rule(), "IP-CIDR6,2001:db8::/32,TUNNEL-1,no-resolve")
+
+        cfg = AppConfig(routing_mode=RoutingMode.SPLIT_RU_VPN, rules=[ipv6_rule])
+        res = generate_mihomo_config(
+            app_config=cfg,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+            external_vpn_interface="AmneziaVPN",
+            external_vpn_dns=["2001:4860:4860::8888", "100.64.0.1"],
+            render_yaml=False,
+        )
+        self.assertEqual(res.yaml_text, "")
+        rules = res.config_dict["rules"]
+        self.assertIn("IP-CIDR6,2001:db8::/32,TUNNEL-1,no-resolve", rules)
+        self.assertNotIn("IP-CIDR,2001:4860:4860::8888/32,TUNNEL-1,no-resolve", rules)
+        # PRIVATE_SUBNETS short-circuit before PROCESS-NAME rules
+        lan_idx = rules.index(f"IP-CIDR,192.168.0.0/16,{DIRECT_PHYSICAL_PROXY_NAME},no-resolve")
+        first_proc_idx = next(i for i, r in enumerate(rules) if r.startswith("PROCESS-NAME,"))
+        self.assertLess(lan_idx, first_proc_idx)
+
+        # Mode 3 without custom PROCESS-NAME rules disables find-process-mode
+        cfg_direct = AppConfig(routing_mode=RoutingMode.ALL_DIRECT)
+        res_direct = generate_mihomo_config(
+            app_config=cfg_direct,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            render_yaml=False,
+        )
+        self.assertEqual(res_direct.config_dict["find-process-mode"], "off")
+
+        # 3. AppConfig.from_dict tolerates corrupted numeric fields without dropping rules
+        corrupt_fields = {
+            "routing_mode": "SPLIT_RU_VPN",
+            "tun_mtu": "not-a-number",
+            "api_port": None,
+            "mixed_port": "bad",
+            "last_core_check_ts": "oops",
+            "rules": [{"rule_type": "DOMAIN", "value": "example.org", "target": "DIRECT"}],
+        }
+        safe_cfg = AppConfig.from_dict(corrupt_fields)
+        self.assertEqual(safe_cfg.tun_mtu, 1500)
+        self.assertEqual(safe_cfg.api_port, 9090)
+        self.assertEqual(len(safe_cfg.rules), 1)
+
+        # StateStore backs up unparseable JSON before resetting
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "catawg_state.json"
+            sp.write_text("{broken json", encoding="utf-8")
+            StateStore(sp).load()
+            self.assertTrue(sp.with_suffix(".corrupt.bak").is_file())
+
+        # 4. TrafficStatsStore two-tier rollup preserves totals across >2h buckets
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_path = Path(tmp) / "traffic_stats.json"
+            old_min = int((time.time() - 5 * 3600) // 60)  # 5 hours ago
+            stats_path.write_text(
+                json.dumps({"buckets": {str(old_min): [1000, 2000, 3000, 4000]}, "resets": {}}),
+                encoding="utf-8",
+            )
+            st = TrafficStatsStore(stats_path)
+            self.assertEqual(len(st._buckets), 0)
+            self.assertEqual(len(st._hourly), 1)
+            self.assertEqual(st.get_totals("1h"), (0, 0, 0, 0))
+            self.assertEqual(st.get_totals("1d"), (1000, 2000, 3000, 4000))
+            st.record_delta(500, 100, 200, 300)
+            self.assertEqual(st.get_totals("1h"), (500, 100, 200, 300))
+            self.assertEqual(st.get_totals("1d"), (1500, 2100, 3200, 4300))
+            st.save(force=True)
+
+        # 5. ZipSlip guard blocks path traversal during safe extraction
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "evil.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("../escape.txt", "pwned")
+            with self.assertRaises(RuntimeError):
+                _safe_extract_zip(zpath, Path(tmp) / "out")
+
+        # 6. macOS privileged supervisor rejects untrusted binary / system paths
+        from core.mac_privileged_supervisor import _validate_safe_session_path, _validate_trusted_mihomo_bin
+
+        with self.assertRaises((PermissionError, FileNotFoundError)):
+            _validate_trusted_mihomo_bin("/tmp/evil_binary")
+        with self.assertRaises(PermissionError):
+            _validate_safe_session_path("/etc/sudoers", expected_name="mihomo.log")
 
 
 if __name__ == "__main__":

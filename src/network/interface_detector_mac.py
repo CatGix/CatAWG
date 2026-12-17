@@ -497,7 +497,10 @@ def detect_active_external_vpn(
     return vpns[0]
 
 
-def detect_external_vpn_host_routes(physical_if_name_or_index: object) -> list[str]:
+def detect_external_vpn_host_routes(
+    physical_if_name_or_index: object,
+    netstat_out: Optional[str] = None,
+) -> list[str]:
     """Detect /32 host routes via gateway on the physical adapter (created by AmneziaVPN/WG
     for reaching the VPN server endpoint). Excluding these prevents routing loops!
     """
@@ -512,7 +515,7 @@ def detect_external_vpn_host_routes(physical_if_name_or_index: object) -> list[s
     if not phys_name:
         return []
 
-    out = _run_cmd(["/usr/sbin/netstat", "-rn", "-f", "inet"])
+    out = netstat_out if netstat_out is not None else _run_cmd(["/usr/sbin/netstat", "-rn", "-f", "inet"])
     valid: list[str] = []
     seen: set[str] = set()
     for line in out.splitlines():
@@ -666,11 +669,14 @@ def _parse_bsd_cidr(dest: str) -> Optional[ipaddress.IPv4Network]:
         return None
 
 
-def compute_non_colliding_tun_routes(own_tun_name: str = "utun19") -> list[str]:
+def compute_non_colliding_tun_routes(
+    own_tun_name: str = "utun19",
+    netstat_out: Optional[str] = None,
+) -> list[str]:
     """Compute a minimal set of IPv4 CIDRs covering public internet that NEVER collide with existing
     macOS BSD routes (works seamlessly with AmneziaWG /1 routes, VLESS 1/8..64/2+128/1 routes, etc.).
     """
-    out = _run_cmd(["/usr/sbin/netstat", "-rn", "-f", "inet"])
+    out = netstat_out if netstat_out is not None else _run_cmd(["/usr/sbin/netstat", "-rn", "-f", "inet"])
     existing_nets: list[ipaddress.IPv4Network] = []
     own_low = own_tun_name.strip().lower()
 

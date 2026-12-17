@@ -60,21 +60,28 @@ class ProcessJobObject:
 
     def __init__(self) -> None:
         self._handle: Optional[int] = None
+        self._kernel32 = None
         if sys.platform == "win32":
+            self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            self._kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            self._kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+            self._kernel32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            self._kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            self._kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+            self._kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            self._kernel32.CloseHandle.restype = wintypes.BOOL
             self._create_job()
 
     def _create_job(self) -> None:
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-
-        kernel32.SetInformationJobObject.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32 = self._kernel32
+        if kernel32 is None:
+            return
 
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
@@ -91,7 +98,10 @@ class ProcessJobObject:
             ctypes.sizeof(info),
         )
         if not ok:
-            logger.warning("Failed to configure KILL_ON_JOB_CLOSE on Job Object")
+            logger.warning(
+                "Failed to configure KILL_ON_JOB_CLOSE on Job Object (error=%s)",
+                ctypes.get_last_error(),
+            )
             kernel32.CloseHandle(ctypes.c_void_p(job))
             return
 
@@ -99,25 +109,24 @@ class ProcessJobObject:
 
     def assign_process(self, process_handle: int) -> bool:
         """Assign a running subprocess handle (Popen._handle) to this Job Object."""
-        if sys.platform != "win32" or not self._handle:
+        if sys.platform != "win32" or not self._handle or self._kernel32 is None:
             return False
 
-        kernel32 = ctypes.windll.kernel32
-        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-
         ok = bool(
-            kernel32.AssignProcessToJobObject(
+            self._kernel32.AssignProcessToJobObject(
                 ctypes.c_void_p(self._handle),
                 ctypes.c_void_p(process_handle),
             )
         )
         if not ok:
-            logger.warning("AssignProcessToJobObject failed (process may already be in a nested job)")
+            logger.warning(
+                "AssignProcessToJobObject failed (error=%s; process may already be in a nested job)",
+                ctypes.get_last_error(),
+            )
         return ok
 
     def close(self) -> None:
         """Close the Job Object handle (kills any remaining assigned processes)."""
-        if sys.platform == "win32" and self._handle:
-            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+        if sys.platform == "win32" and self._handle and self._kernel32 is not None:
+            self._kernel32.CloseHandle(ctypes.c_void_p(self._handle))
             self._handle = None
