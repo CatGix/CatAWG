@@ -1,10 +1,11 @@
-**CatAWG** — простая, но очень мощная open-source программа для маршрутизации трафика с клиентом AmneziaVPN. Основан на движке [mihomo](https://github.com/MetaCubeX/mihomo) . Не собирает данные и никуда их не отправляет.
+**CatAWG** — простая, но очень мощная open-source программа для маршрутизации трафика с клиентом AmneziaVPN.
+Основная задача программы, забыть о проблеме разделения трафика на RU и VPN
+Основан на движке [mihomo](https://github.com/MetaCubeX/mihomo) . Не собирает данные и никуда их не отправляет.
 
 <p align="center">
   <img width="45%" alt="CatAWG" src="https://github.com/user-attachments/assets/7e52daf9-9b85-4db5-857b-b67f742b3ccb" />
   <img width="45%" alt="CatAWG 2" src="https://github.com/user-attachments/assets/df3c58a0-10e5-4cd1-b628-913aa32dcd5c" />
 </p>
-
 
 **Важно: Данная программа не имеет отношения к команде и разработчикам AmneziaVPN.**
 
