@@ -43,6 +43,7 @@
 <img width="1686" height="826" alt="image" src="https://github.com/user-attachments/assets/a63d52d1-527c-4b26-8a5d-1edf9331d43f" />
 
 
+
 1. Создать список.
 2. Добавить домен или подсеть.
 3. Выбрать, через какой путь пойдут маршруты из списка.
