@@ -122,11 +122,16 @@ def _build_antiloop_entries(
 
         if is_ip_address(server):
             cidr = normalize_cidr(server)
-            bypass_rules.append(f"IP-CIDR,{cidr},{direct_target},no-resolve")
+            prefix = "IP-CIDR6" if ":" in cidr else "IP-CIDR"
+            bypass_rules.append(f"{prefix},{cidr},{direct_target},no-resolve")
             exclude_cidrs.append(cidr)
             summary.append(f"{cidr} (IP, {profile.name})")
         else:
-            domain = server.lower().rstrip(".")
+            from utils.formatting import sanitize_domain
+            try:
+                domain = sanitize_domain(server)
+            except ValueError:
+                continue
             bypass_rules.append(f"DOMAIN,{domain},{direct_target}")
             summary.append(f"{domain} (Domain, {profile.name})")
 
@@ -139,27 +144,29 @@ def _map_target(stream: StreamType, direct_target: str) -> str:
     return stream.value
 
 
+import ipaddress as _ipaddress
+
+_INTERNAL_TUNNEL_DNS_NETS = (
+    _ipaddress.ip_network("100.64.0.0/10"),
+    _ipaddress.ip_network("10.0.0.0/8"),
+    _ipaddress.ip_network("172.16.0.0/12"),
+)
+_YAML_SAFE_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
 def _is_internal_tunnel_dns(ip_str: str) -> bool:
     """Return True if DNS IP belongs to an internal VPN tunnel range (e.g. AmneziaVPN 100.64.0.1 or 10.x.x.x)."""
-    import ipaddress
-
     try:
-        ip = ipaddress.ip_address(ip_str)
+        ip = _ipaddress.ip_address(ip_str)
     except ValueError:
         return False
-    return (
-        ip in ipaddress.ip_network("100.64.0.0/10")
-        or ip in ipaddress.ip_network("10.0.0.0/8")
-        or ip in ipaddress.ip_network("172.16.0.0/12")
-    )
+    return any(ip in net for net in _INTERNAL_TUNNEL_DNS_NETS)
 
 
 def _derive_tun_dns_ip(fake_ip_range: str) -> str:
     """Return the virtual TUN DNS IP (network + 2, e.g. 198.19.0.2 for 198.19.0.1/16)."""
-    import ipaddress
-
     try:
-        net = ipaddress.ip_network(fake_ip_range.strip(), strict=False)
+        net = _ipaddress.ip_network(fake_ip_range.strip(), strict=False)
         if net.version == 4 and net.num_addresses >= 4:
             return str(net.network_address + 2)
     except ValueError:
@@ -438,7 +445,8 @@ def generate_mihomo_config(
         _append_custom_rules(rules, effective_rules, direct_target)
 
         # 3. Built-in RU sites, banks & government services -> DIRECT-PHYSICAL
-        rules.extend(build_ru_preset_rules(has_geodata=has_geodata, direct_target=direct_target))
+        if app_config.ru_preset_enabled:
+            rules.extend(build_ru_preset_rules(has_geodata=has_geodata, direct_target=direct_target))
 
         # 4. Remaining foreign traffic -> AmneziaVPN
         match_target = StreamType.TUNNEL_1.value if t1_ready else direct_target
@@ -556,8 +564,9 @@ def generate_mihomo_config(
         cfg["interface-name"] = physical_interface
 
     yaml_text = (
-        yaml.safe_dump(
+        yaml.dump(
             cfg,
+            Dumper=_YAML_SAFE_DUMPER,
             allow_unicode=True,
             sort_keys=False,
             default_flow_style=False,

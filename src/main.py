@@ -118,7 +118,15 @@ def main() -> int:
                 return
             if has_pending_route_backup():
                 logger.warning("Found orphaned route/DNS backup on startup — restoring clean routes...")
-                restore_intercept_metrics()
+                if sys.platform == "darwin" and hasattr(os, "geteuid") and os.geteuid() != 0:
+                    from core.mac_privileged_supervisor import call_helper_daemon, is_helper_daemon_available
+
+                    if is_helper_daemon_available():
+                        call_helper_daemon({"action": "STOP"}, timeout=10.0)
+                    else:
+                        logger.warning("macOS helper daemon unavailable; non-root self-heal cannot modify DNS.")
+                else:
+                    restore_intercept_metrics()
             else:
                 remove_nrpt_dns_shield()
         except Exception as exc:

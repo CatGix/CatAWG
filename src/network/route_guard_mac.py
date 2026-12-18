@@ -108,6 +108,14 @@ def flush_windows_dns_cache() -> None:
     flush_macos_dns_cache()
 
 
+def _is_valid_ip(addr: str) -> bool:
+    try:
+        ipaddress.ip_address(addr.strip())
+        return True
+    except ValueError:
+        return False
+
+
 def _get_service_dns_servers(service_name: str) -> list[str]:
     if not service_name:
         return []
@@ -119,17 +127,18 @@ def _get_service_dns_servers(service_name: str) -> list[str]:
     servers: list[str] = []
     for line in out.splitlines():
         s = line.strip()
-        if s and _sanitize_ipv4_addr(s):
+        if s and _is_valid_ip(s):
             servers.append(s)
     return servers
 
 
 def _set_service_dns_servers(service_name: str, servers: list[str]) -> bool:
-    if not service_name or os.geteuid() != 0:
+    if not service_name or service_name.startswith("-") or os.geteuid() != 0:
         return False
+    clean_servers = [s.strip() for s in servers if _is_valid_ip(str(s))]
     args = ["/usr/sbin/networksetup", "-setdnsservers", service_name]
-    if servers:
-        args.extend(servers)
+    if clean_servers:
+        args.extend(clean_servers)
     else:
         args.append("Empty")
     ok, _ = _run_root_cmd(args, timeout=5.0)
@@ -381,6 +390,9 @@ def apply_intercept_metrics(
             existing_backup["dns_shield_service"] = svc_name
             existing_backup["dns_shield_original_servers"] = orig_servers
         dns_shield_applied = _set_service_dns_servers(svc_name, [clean_tun_dns])
+    elif not smhnr_dns_shield and existing_backup.get("dns_shield_service"):
+        remove_nrpt_dns_shield()
+        existing_backup["dns_shield_active"] = False
 
     existing_backup["external_vpn_name"] = clean_vpn
     existing_backup["physical_adapter_name"] = clean_phys
@@ -394,7 +406,14 @@ def apply_intercept_metrics(
         existing_backup["tun_routes"] = clean_tun_routes
 
     try:
-        bf.write_text(json.dumps(existing_backup, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_bf = bf.with_name(f"{bf.name}.{os.getpid()}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp_bf), flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps(existing_backup, ensure_ascii=False, indent=2))
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_bf, bf)
     except Exception as exc:
         logger.warning("Could not write macOS route/DNS backup: %s", exc)
 
@@ -474,11 +493,12 @@ def restore_intercept_metrics(
         return True, ""
 
     # 1. Restore macOS network service DNS servers first
+    dns_restored = True
     svc = str(data.get("dns_shield_service") or "").strip()
     orig_dns = data.get("dns_shield_original_servers")
     if svc:
         servers = [str(x) for x in orig_dns] if isinstance(orig_dns, list) else []
-        _set_service_dns_servers(svc, servers)
+        dns_restored = _set_service_dns_servers(svc, servers)
 
     # 2. Remove temporary -ifscope routes added by CatAWG
     clean_phys = _sanitize_iface(str(data.get("physical_adapter_name") or fallback_phys_name or ""))
@@ -512,8 +532,10 @@ def restore_intercept_metrics(
             _run_root_cmd(["/sbin/route", "-n", "delete", "-net", dpfx, "-interface", clean_vpn])
 
     flush_macos_dns_cache()
-    bf.unlink(missing_ok=True)
-    return True, "Маршруты macOS и системный DNS восстановлены."
+    if dns_restored:
+        bf.unlink(missing_ok=True)
+        return True, "Маршруты macOS и системный DNS восстановлены."
+    return False, "Маршруты macOS сброшены, но не удалось восстановить DNS (бэкап сохранён)."
 
 
 def cleanup_stale_tun_routes(device_name: str = "utun19") -> tuple[bool, list[str]]:

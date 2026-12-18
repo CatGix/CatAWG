@@ -24,7 +24,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "app_name": {"ru": "CatAWG", "en": "CatAWG"},
     "nav_home": {"ru": "Главная", "en": "Home"},
     "nav_routing": {"ru": "Маршрутизация", "en": "Routing"},
-    "nav_diagnostics": {"ru": "Диагностика и логи", "en": "Diagnostics & Logs"},
+    "nav_diagnostics": {"ru": "Диагностика", "en": "Diagnostics"},
     "nav_about": {"ru": "Справка", "en": "About"},
     "sidebar_collapse": {"ru": "Свернуть боковое меню", "en": "Collapse sidebar"},
     "sidebar_expand": {"ru": "Развернуть боковое меню", "en": "Expand sidebar"},
@@ -175,6 +175,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
             "Core: Mihomo.\n"
             "Compatibility: works exclusively with the AmneziaVPN client."
         ),
+    },
+    "about_github": {
+        "ru": "GitHub:",
+        "en": "GitHub:",
     },
     # Dialogs
     "already_running_title": {"ru": "CatAWG уже запущен", "en": "CatAWG is already running"},

@@ -51,7 +51,7 @@ def relaunch_as_admin(extra_args: Optional[list[str]] = None) -> bool:
     )
     try:
         proc = subprocess.run(
-            ["osascript", "-e", apple_script],
+            ["/usr/bin/osascript", "-e", apple_script],
             capture_output=True,
             text=True,
             timeout=120,
@@ -82,7 +82,7 @@ def run_privileged_shell(shell_command: str, prompt: str = "") -> tuple[bool, st
     )
     try:
         proc = subprocess.run(
-            ["osascript", "-e", apple_script],
+            ["/usr/bin/osascript", "-e", apple_script],
             capture_output=True,
             text=True,
             timeout=180,

@@ -56,9 +56,19 @@ def _validate_safe_session_path(raw_path: str, expected_name: str, must_exist: b
     resolved = p.resolve(strict=must_exist)
     if expected_name and resolved.name != expected_name:
         raise PermissionError(f"Ожидалось имя файла/каталога {expected_name}, получено {resolved.name}")
-    # Prevent writing to system directories
-    for forbidden in ("/etc", "/System", "/usr", "/bin", "/sbin", "/Library/LaunchDaemons", "/Library/LaunchAgents"):
-        fp = Path(forbidden)
+    # Prevent writing to system directories (resolve both sides so /etc -> /private/etc is matched on macOS)
+    for forbidden in (
+        "/etc",
+        "/private/etc",
+        "/private/var",
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/Library/LaunchDaemons",
+        "/Library/LaunchAgents",
+    ):
+        fp = Path(forbidden).resolve(strict=False)
         if resolved == fp or fp in resolved.parents:
             raise PermissionError(f"Запрещённый системный путь: {resolved}")
     return resolved
@@ -92,8 +102,17 @@ def _recv_json_line(sock: socket.socket) -> Optional[dict[str, Any]]:
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -224,15 +243,18 @@ class _ManagedMihomoSession:
                 )
 
                 api_client = MihomoApiClient(port=self._api_port, secret=self._api_secret)
-                deadline = time.monotonic() + 8.0
-                api_ready = False
-                while time.monotonic() < deadline:
-                    if self._proc.poll() is not None:
-                        break
-                    if api_client.is_alive(timeout=0.45):
-                        api_ready = True
-                        break
-                    time.sleep(0.15)
+                try:
+                    deadline = time.monotonic() + 8.0
+                    api_ready = False
+                    while time.monotonic() < deadline:
+                        if self._proc.poll() is not None:
+                            break
+                        if api_client.is_alive(timeout=0.45):
+                            api_ready = True
+                            break
+                        time.sleep(0.15)
+                finally:
+                    api_client.close()
 
                 if not api_ready:
                     tail = _read_mihomo_error_tail(log_file)
@@ -452,7 +474,11 @@ def run_daemon() -> int:
     signal.signal(signal.SIGINT, _on_sig)
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(HELPER_SOCKET_PATH)
+    old_umask = os.umask(0o117)
+    try:
+        server.bind(HELPER_SOCKET_PATH)
+    finally:
+        os.umask(old_umask)
     _configure_socket_permissions(HELPER_SOCKET_PATH)
     server.listen(8)
     server.setblocking(False)

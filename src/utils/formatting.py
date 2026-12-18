@@ -39,9 +39,12 @@ def format_traffic_mb_gb_tb(num_bytes: int) -> str:
     if b == 0:
         return "0 МБ"
     mb = b / (1024.0 * 1024.0)
-    if mb < 1024.0:
+    if mb < 0.1:
+        return "< 0.1 МБ"
+    if round(mb) < 1024:
         if mb < 10.0 and mb != int(mb):
-            return f"{mb:.1f}".rstrip("0").rstrip(".") + " МБ"
+            s = f"{mb:.1f}".rstrip("0").rstrip(".")
+            return f"{s or '0.1'} МБ"
         return f"{round(mb)} МБ"
     gb = mb / 1024.0
     if gb < 1024.0:
@@ -104,6 +107,9 @@ def sanitize_domain(raw: str) -> str:
     else:
         # Strip path if pasted without scheme (e.g. youtube.com/watch?v=...)
         text = text.split("/")[0]
+        # Reject bare IPv4/IPv6 before splitting on ':' so IPv6 isn't truncated to its first hextet
+        if is_ip_address(text):
+            raise ValueError(f"Ожидался домен, получен IP-адрес: {raw}")
         # Strip port if present
         if ":" in text and not text.startswith("["):
             text = text.split(":")[0]
@@ -126,10 +132,17 @@ def sanitize_domain(raw: str) -> str:
         raise ValueError(f"Некорректное IDN-имя домена: {raw}") from exc
 
     labels = ascii_domain.split(".")
-    if len(labels) < 1 or any(not DOMAIN_LABEL_RE.match(lbl) for lbl in labels):
+    if len(labels) < 2 or len(ascii_domain) > 253 or any(not DOMAIN_LABEL_RE.match(lbl) for lbl in labels):
         raise ValueError(f"Некорректный формат домена: {raw}")
 
     return ascii_domain
+
+
+def _validate_process_basename(name: str) -> str:
+    clean = name.strip()
+    if not clean or any(ch in clean for ch in (",", "\r", "\n", "\x00")):
+        raise ValueError(f"Недопустимые символы в имени процесса: {name!r}")
+    return clean
 
 
 def normalize_process_name(raw: str) -> str:
@@ -152,15 +165,15 @@ def normalize_process_name(raw: str) -> str:
                     info = plistlib.load(fp)
                 exe_name = str(info.get("CFBundleExecutable") or "").strip()
                 if exe_name:
-                    return exe_name
+                    return _validate_process_basename(exe_name)
             except Exception:
                 pass
         macos_dir = app_path / "Contents" / "MacOS"
         if macos_dir.is_dir():
             for child in sorted(macos_dir.iterdir()):
                 if child.is_file():
-                    return child.name
-        return app_path.stem
+                    return _validate_process_basename(child.name)
+        return _validate_process_basename(app_path.stem)
 
     # If full path was provided, take basename
     if "\\" in text or "/" in text:
@@ -168,4 +181,4 @@ def normalize_process_name(raw: str) -> str:
 
     if sys.platform == "win32" and not text.lower().endswith(".exe"):
         text = f"{text}.exe"
-    return text
+    return _validate_process_basename(text)

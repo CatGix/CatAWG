@@ -198,15 +198,18 @@ def _safe_extract_gz(gz_path: Path, output_bin: Path) -> None:
 def _atomic_replace_with_retry(src: Path, dst: Path, retries: int = 5) -> None:
     tmp_dst = dst.with_name(f"{dst.name}.new")
     shutil.copy2(src, tmp_dst)
-    for attempt in range(retries):
-        try:
-            tmp_dst.replace(dst)
-            return
-        except PermissionError:
-            if attempt == retries - 1:
-                tmp_dst.unlink(missing_ok=True)
-                raise
-            time.sleep(0.15 * (attempt + 1))
+    try:
+        for attempt in range(retries):
+            try:
+                tmp_dst.replace(dst)
+                return
+            except PermissionError:
+                if attempt == retries - 1:
+                    raise
+                time.sleep(0.15 * (attempt + 1))
+    except Exception:
+        tmp_dst.unlink(missing_ok=True)
+        raise
 
 
 def install_staged_mihomo_binary(staged_bin: Path) -> tuple[bool, str, Path]:
@@ -307,9 +310,11 @@ class CoreCheckWorker(QThread):
             self.finished_check.emit(True, self._local_version, "", "")
             return
         try:
+            from core.app_updater import is_newer_version, parse_version_tuple
+
             tag, _url = check_latest_mihomo_release()
-            if tag.lstrip("v") == self._local_version.lstrip("v"):
-                msg = f"У вас уже установлена последняя версия ядра Mihomo ({tag})."
+            if parse_version_tuple(self._local_version) and not is_newer_version(tag, self._local_version):
+                msg = f"У вас уже установлена последняя версия ядра Mihomo ({self._local_version})."
             else:
                 msg = f"Доступно обновление на GitHub: {self._local_version} → {tag}."
             self.finished_check.emit(True, self._local_version, tag, msg)
@@ -330,8 +335,16 @@ class CoreDownloadWorker(QThread):
     def run(self) -> None:
         tmp_dir = Path(tempfile.mkdtemp(prefix="catawg_core_"))
         try:
+            from core.app_updater import is_trusted_github_url
+
             self.progress.emit("Поиск последнего релиза Mihomo (macOS arm64) на GitHub...")
             tag, dl_url, expected_sha256 = resolve_latest_mihomo_release(self._repo)
+            if not re.fullmatch(r"v?[A-Za-z0-9._-]+", tag):
+                raise RuntimeError(f"Некорректный тег релиза Mihomo: {tag}")
+            if not is_trusted_github_url(dl_url):
+                raise RuntimeError(f"Недоверенный URL загрузки Mihomo: {dl_url}")
+            if not expected_sha256:
+                raise RuntimeError("Не удалось получить контрольную сумму SHA-256 для проверки Mihomo.")
             gz_path = tmp_dir / f"mihomo-{tag}.gz"
 
             self.progress.emit(f"Скачивание Mihomo {tag} (Apple Silicon) с GitHub...")
@@ -339,7 +352,7 @@ class CoreDownloadWorker(QThread):
             if size < 1_000_000:
                 raise RuntimeError(f"Архив Mihomo слишком мал ({size} байт).")
 
-            if expected_sha256 and actual_sha256 != expected_sha256.lower():
+            if actual_sha256 != expected_sha256.lower():
                 raise RuntimeError(
                     f"Контрольная сумма SHA-256 архива Mihomo не совпала! "
                     f"Ожидалось {expected_sha256[:16]}…, получено {actual_sha256[:16]}…."

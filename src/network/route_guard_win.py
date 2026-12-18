@@ -90,10 +90,17 @@ def _run_ps(
         return True, ""
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     run_env = {**os.environ, **(env_vars or {})} if env_vars else None
+    ps_exe = str(
+        Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
     try:
         proc = subprocess.run(
             [
-                "powershell.exe",
+                ps_exe,
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
@@ -513,7 +520,11 @@ def apply_intercept_metrics(
 
     orig_m = existing_backup.get("original_metric")
     if orig_m is None or existing_backup.get("external_vpn_name") != external_vpn_name:
-        orig_m = int(original_metric) if (original_metric and original_metric < INTERCEPT_VPN_METRIC) else 5
+        orig_m = int(original_metric) if (original_metric is not None and original_metric < INTERCEPT_VPN_METRIC) else 5
+    try:
+        safe_orig_m = int(orig_m)
+    except (TypeError, ValueError):
+        safe_orig_m = 5
 
     prev_dns_pfxs = _sanitize_ipv4_cidrs(
         existing_backup.get("vpn_dns_prefixes") if isinstance(existing_backup.get("vpn_dns_prefixes"), list) else []
@@ -522,7 +533,7 @@ def apply_intercept_metrics(
 
     backup = {
         "external_vpn_name": external_vpn_name,
-        "original_metric": int(orig_m),
+        "original_metric": safe_orig_m,
         "original_auto_metric": str(existing_backup.get("original_auto_metric") or "Disabled"),
         "pre_existing_vpn_routes": _sanitize_ipv4_cidrs(
             existing_backup.get("pre_existing_vpn_routes") if isinstance(existing_backup.get("pre_existing_vpn_routes"), list) else []
@@ -539,9 +550,15 @@ def apply_intercept_metrics(
         "vpn_dns_prefixes": merged_dns_pfxs,
         "host_model_backup": host_model_backup,
         "nrpt_shield": bool(smhnr_dns_shield),
+        "tun_dns_ip": clean_tun_dns,
     }
     try:
-        bf.write_text(json.dumps(backup, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_bf = bf.with_name(f"{bf.name}.{os.getpid()}.tmp")
+        with tmp_bf.open("w", encoding="utf-8") as fp:
+            fp.write(json.dumps(backup, ensure_ascii=False, indent=2))
+            fp.flush()
+            os.fsync(fp.fileno())
+        tmp_bf.replace(bf)
     except Exception as exc:
         logger.warning("Could not write route/DNS backup: %s", exc)
 
@@ -597,7 +614,9 @@ try {
     $nrptOk = $false
 }"""
         if smhnr_dns_shield
-        else "$nrptOk = $true"
+        else """Get-DnsClientNrptRule | Where-Object { $_.Comment -eq $env:NG_NRPT_COMMENT } |
+    Remove-DnsClientNrptRule -Force
+$nrptOk = $true"""
     )
 
     ps_script = (
@@ -695,9 +714,10 @@ Write-Output "OK|TUN=$okTun|PHYS=$okPhys|VPN=$okVpn|NRPT=$nrptOk|ROUTER=$ipRoute
         },
     )
     if ok and "OK|" in out:
-        all_routes_ok = "TUN=True" in out and "PHYS=True" in out and "VPN=True" in out
+        ok_line = next((ln for ln in reversed(out.splitlines()) if "OK|" in ln), out.splitlines()[-1])
+        all_routes_ok = "TUN=True" in ok_line and "PHYS=True" in ok_line and "VPN=True" in ok_line
         fields: dict[str, str] = {}
-        for part in out.splitlines()[-1].split("|"):
+        for part in ok_line.split("|"):
             if "=" in part:
                 k, v = part.split("=", 1)
                 fields[k.strip()] = v.strip()
@@ -903,7 +923,7 @@ Write-Output "RESTORED|BOUNCED=$bounced|VPN=$vpnDiag"
     )
     if ok and "RESTORED|" in out:
         bf.unlink(missing_ok=True)
-        last_line = out.splitlines()[-1]
+        last_line = next((ln for ln in reversed(out.splitlines()) if "RESTORED|" in ln), out.splitlines()[-1])
         if "BOUNCED=True" in last_line:
             return True, f"Маршруты восстановлены; выполнен авто-перезапуск адаптера {phys_name}."
         return True, f"Маршруты и DNS-щит восстановлены ({last_line})."

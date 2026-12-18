@@ -143,7 +143,7 @@ class TunnelProfile:
             name=str(data.get("name", "Unnamed")),
             protocol=str(data.get("protocol", "unknown")),
             server=str(data.get("server", "")),
-            port=int(data.get("port", 0)),
+            port=_safe_int(data.get("port", 0), 0, min_val=0, max_val=65535),
             raw_proxy=dict(data.get("raw_proxy", {})),
             source_format=str(data.get("source_format", "uri")),
         )
@@ -165,6 +165,9 @@ class RoutingRule:
             self.rule_type = RuleType(str(self.rule_type))
         if not isinstance(self.target, StreamType):
             self.target = StreamType(str(self.target))
+        self.value = str(self.value).strip()
+        if not self.value or any(ch in self.value for ch in (",", "\r", "\n", "\x00")):
+            raise ValueError(f"Invalid routing rule value: {self.value!r}")
 
     def to_mihomo_rule(self) -> str:
         if self.rule_type == RuleType.IP_CIDR:
@@ -262,8 +265,14 @@ class RoutingList:
             self.target = StreamType(str(self.target))
 
     def counts(self) -> tuple[int, int]:
-        """Return (domain_count, ip_count) for valid entries in this list."""
+        """Return (domain_count, ip_count) for valid entries in this list (cached by entries tuple)."""
+        key = tuple(self.entries)
+        cached_key = getattr(self, "_counts_cache_key", None)
+        if cached_key == key:
+            return getattr(self, "_counts_cache_val")
         _, domains, ips, _ = parse_routing_list_entries(self.entries)
+        self._counts_cache_key = key
+        self._counts_cache_val = (domains, ips)
         return domains, ips
 
     def to_routing_rules(self) -> list[RoutingRule]:
@@ -350,6 +359,8 @@ class AppConfig:
     geoip_url: str = DEFAULT_GEOIP_URL
     geosite_url: str = DEFAULT_GEOSITE_URL
     last_core_check_ts: float = 0.0
+    last_app_check_ts: float = 0.0
+    last_geo_check_ts: float = 0.0
 
     def get_profile(self, profile_id: Optional[str]) -> Optional[TunnelProfile]:
         if not profile_id:
@@ -413,6 +424,8 @@ class AppConfig:
             "geoip_url": self.geoip_url,
             "geosite_url": self.geosite_url,
             "last_core_check_ts": self.last_core_check_ts,
+            "last_app_check_ts": self.last_app_check_ts,
+            "last_geo_check_ts": self.last_geo_check_ts,
         }
 
     @classmethod
@@ -459,6 +472,20 @@ class AppConfig:
         if not mtu_user_set and raw_mtu == 1280:
             raw_mtu = 1500
 
+        direct_dns_raw = str(data.get("direct_dns_mode", "google_cloudflare"))
+        direct_dns_mode = direct_dns_raw if direct_dns_raw in ("google_cloudflare", "yandex_dns") else "google_cloudflare"
+
+        tun_stack_raw = str(data.get("tun_stack", "mixed")).lower()
+        tun_stack = tun_stack_raw if tun_stack_raw in ("mixed", "system", "gvisor") else "mixed"
+
+        fake_ip_raw = str(data.get("fake_ip_range", "198.19.0.1/16")).strip()
+        try:
+            import ipaddress
+            net = ipaddress.ip_network(fake_ip_raw, strict=False)
+            fake_ip_range = fake_ip_raw if net.version == 4 else "198.19.0.1/16"
+        except ValueError:
+            fake_ip_range = "198.19.0.1/16"
+
         return cls(
             routing_mode=routing_mode,
             tunnel_1_id=data.get("tunnel_1_id"),
@@ -472,16 +499,16 @@ class AppConfig:
             intercept_external_vpn=bool(data.get("intercept_external_vpn", True)),
             external_vpn_adapter=str(data.get("external_vpn_adapter", "AUTO")),
             auto_intercept_on_connect=bool(data.get("auto_intercept_on_connect", False)),
-            direct_dns_mode=str(data.get("direct_dns_mode", "google_cloudflare")),
+            direct_dns_mode=direct_dns_mode,
             api_port=_safe_int(data.get("api_port", 9090), 9090, min_val=1024, max_val=65535),
             mixed_port=_safe_int(data.get("mixed_port", 7897), 7897, min_val=1024, max_val=65535),
             tun_mtu=raw_mtu,
             tun_mtu_user_set=mtu_user_set,
-            tun_stack=str(data.get("tun_stack", "mixed")),
+            tun_stack=tun_stack,
             theme=str(data.get("theme", "dark")),
             language=str(data.get("language", "ru")),
             sidebar_collapsed=bool(data.get("sidebar_collapsed", False)),
-            fake_ip_range=str(data.get("fake_ip_range", "198.19.0.1/16")),
+            fake_ip_range=fake_ip_range,
             all_dns_via_amnezia=bool(data.get("all_dns_via_amnezia", True)),
             block_browser_doh=bool(data.get("block_browser_doh", True)),
             force_google_ai_via_vpn=bool(data.get("force_google_ai_via_vpn", True)),
@@ -495,4 +522,6 @@ class AppConfig:
             geoip_url=str(data.get("geoip_url", DEFAULT_GEOIP_URL) or DEFAULT_GEOIP_URL),
             geosite_url=str(data.get("geosite_url", DEFAULT_GEOSITE_URL) or DEFAULT_GEOSITE_URL),
             last_core_check_ts=_safe_float(data.get("last_core_check_ts", 0.0), 0.0),
+            last_app_check_ts=_safe_float(data.get("last_app_check_ts", 0.0), 0.0),
+            last_geo_check_ts=_safe_float(data.get("last_geo_check_ts", 0.0), 0.0),
         )

@@ -168,16 +168,24 @@ class GatewayEngine:
         for path in candidates:
             if path.is_file():
                 return path
-        if not getattr(sys, "frozen", False):
+        if not getattr(sys, "frozen", False) and not is_admin():
             which = shutil.which("mihomo")
             return Path(which) if which else None
         return None
 
     def get_local_mihomo_version(self) -> tuple[str, Optional[Path]]:
-        """Query installed mihomo version synchronously."""
+        """Query installed mihomo version synchronously (cached by binary path, mtime, and size)."""
         mihomo_bin = self.find_mihomo_binary()
         if not mihomo_bin:
             return "Не найден", None
+        try:
+            st = mihomo_bin.stat()
+            cache_key = (str(mihomo_bin), st.st_mtime_ns, st.st_size)
+            cached = getattr(self, "_version_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1], mihomo_bin
+        except OSError:
+            cache_key = None
         try:
             proc = subprocess.run(
                 [str(mihomo_bin), "-v"],
@@ -190,12 +198,30 @@ class GatewayEngine:
             out = (proc.stdout or proc.stderr or "").strip()
             m = re.search(r"v\d+\.\d+\.\d+[A-Za-z0-9._-]*", out)
             if m:
-                return m.group(0), mihomo_bin
-            first_line = out.splitlines()[0] if out else "unknown"
-            return first_line[:48], mihomo_bin
+                ver = m.group(0)
+            else:
+                first_line = out.splitlines()[0] if out else "unknown"
+                ver = first_line[:48]
+            if cache_key is not None:
+                self._version_cache = (cache_key, ver)
+            return ver, mihomo_bin
         except Exception as exc:
             logger.warning("Failed to query mihomo version: %s", exc)
             return "Неизвестно", mihomo_bin
+
+    @staticmethod
+    def _write_text_atomic(path: Path, text: str) -> None:
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(text)
+                fp.flush()
+                os.fsync(fp.fileno())
+            tmp.replace(path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _sync_runtime_assets(self, mihomo_bin: Path) -> bool:
         """Ensure geoip.dat and geosite.dat are available in mihomo_home."""
@@ -420,10 +446,10 @@ class GatewayEngine:
 
     def start(self, app_config: AppConfig) -> tuple[bool, str]:
         """Start CatAWG dispatcher on macOS Apple Silicon (uses native privileged supervisor when non-root)."""
-        self._stop_event.clear()
         with self._lock:
             if self._state in (GatewayState.RUNNING, GatewayState.STARTING):
                 return True, "Шлюз уже запущен."
+            self._stop_event.clear()
 
             self._state = GatewayState.STARTING
             self.last_error = ""
@@ -466,7 +492,7 @@ class GatewayEngine:
                 if self._stop_event.is_set():
                     raise _StartupCancelledError("Запуск отменён пользователем.")
 
-                self._runtime_config_path.write_text(gen.yaml_text, encoding="utf-8")
+                self._write_text_atomic(self._runtime_config_path, gen.yaml_text)
                 self._emit_log("INFO", f"Сгенерирован runtime-конфиг: {self._runtime_config_path}")
 
                 rp = self._route_params_dict(app_config)
@@ -498,6 +524,10 @@ class GatewayEngine:
                         self._using_supervisor = False
                         self._emit_log("INFO", "Запуск ядра Mihomo и utun через системную службу CatAWG (без запроса пароля)...")
                         resp = call_helper_daemon({"action": "START", "session": session_payload}, timeout=20.0)
+                        if self._stop_event.is_set():
+                            call_helper_daemon({"action": "STOP"}, timeout=10.0)
+                            self._using_daemon = False
+                            raise _StartupCancelledError("Запуск отменён пользователем.")
                         if not resp or not resp.get("ok"):
                             self._using_daemon = False
                             err_msg = (resp or {}).get("error") or "Системная служба CatAWG не ответила."
@@ -519,9 +549,9 @@ class GatewayEngine:
                             (self._supervisor_dir / old).unlink(missing_ok=True)
                         self._cmd_seq = 0
 
-                        (self._supervisor_dir / "session.json").write_text(
+                        self._write_text_atomic(
+                            self._supervisor_dir / "session.json",
                             json.dumps(session_payload, ensure_ascii=False, indent=2),
-                            encoding="utf-8",
                         )
 
                         self._emit_log("INFO", "Запрос прав администратора macOS для запуска ядра Mihomo и utun...")
@@ -672,6 +702,8 @@ class GatewayEngine:
 
             except _StartupCancelledError as exc:
                 self._force_terminate_process()
+                self._using_supervisor = False
+                self._using_daemon = False
                 if routes_modified:
                     restore_intercept_metrics(
                         fallback_vpn_name=self.active_external_vpn.name if self.active_external_vpn else "",
@@ -684,6 +716,8 @@ class GatewayEngine:
 
             except Exception as exc:
                 self._force_terminate_process()
+                self._using_supervisor = False
+                self._using_daemon = False
                 if routes_modified:
                     restore_intercept_metrics(
                         fallback_vpn_name=self.active_external_vpn.name if self.active_external_vpn else "",
@@ -724,8 +758,8 @@ class GatewayEngine:
                 and (self._home_dir / "geosite.dat").is_file()
             )
             gen = self._build_runtime_config(app_config, has_geodata)
+            self._write_text_atomic(self._runtime_config_path, gen.yaml_text)
             self.last_config_result = gen
-            self._runtime_config_path.write_text(gen.yaml_text, encoding="utf-8")
 
             if self._stop_event.is_set():
                 return False, "Операция отменена остановкой шлюза."

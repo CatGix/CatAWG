@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import os
 import re
 import secrets
 import shutil
@@ -161,10 +162,18 @@ class GatewayEngine:
         return None
 
     def get_local_mihomo_version(self) -> tuple[str, Optional[Path]]:
-        """Query installed mihomo.exe version synchronously (call from worker threads to keep UI responsive)."""
+        """Query installed mihomo.exe version synchronously (cached by binary path, mtime, and size)."""
         mihomo_bin = self.find_mihomo_binary()
         if not mihomo_bin:
             return "Не найден", None
+        try:
+            st = mihomo_bin.stat()
+            cache_key = (str(mihomo_bin), st.st_mtime_ns, st.st_size)
+            cached = getattr(self, "_version_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1], mihomo_bin
+        except OSError:
+            cache_key = None
         try:
             proc = subprocess.run(
                 [str(mihomo_bin), "-v"],
@@ -178,31 +187,52 @@ class GatewayEngine:
             out = (proc.stdout or proc.stderr or "").strip()
             m = re.search(r"v\d+\.\d+\.\d+[A-Za-z0-9._-]*", out)
             if m:
-                return m.group(0), mihomo_bin
-            first_line = out.splitlines()[0] if out else "unknown"
-            return first_line[:48], mihomo_bin
+                ver = m.group(0)
+            else:
+                first_line = out.splitlines()[0] if out else "unknown"
+                ver = first_line[:48]
+            if cache_key is not None:
+                self._version_cache = (cache_key, ver)
+            return ver, mihomo_bin
         except Exception as exc:
             logger.warning("Failed to query mihomo version: %s", exc)
             return "Неизвестно", mihomo_bin
 
-    def _sync_runtime_assets(self, mihomo_bin: Path) -> bool:
-        """Ensure wintun.dll and geoip.dat/geosite.dat are placed in mihomo_home without crashing if locked."""
-        search_bin_dirs = [
+    def _resolve_trusted_wintun_dir(self, mihomo_bin: Path) -> Optional[Path]:
+        """Return the protected directory containing wintun.dll (preferring mihomo_bin.parent to prevent DLL hijack)."""
+        for d in (
             mihomo_bin.parent,
             get_executable_dir() / "assets" / "bin",
             get_project_root() / "assets" / "bin",
-        ]
-        for d in search_bin_dirs:
-            wintun = d / "wintun.dll"
-            if wintun.is_file():
-                dst = self._home_dir / "wintun.dll"
+        ):
+            if (d / "wintun.dll").is_file():
+                return d
+        return None
+
+    @staticmethod
+    def _write_text_atomic(path: Path, text: str) -> None:
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(text)
+                fp.flush()
+                os.fsync(fp.fileno())
+            tmp.replace(path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def _sync_runtime_assets(self, mihomo_bin: Path) -> bool:
+        """Ensure geoip.dat/geosite.dat are placed in mihomo_home without planting wintun.dll in user-writable %LOCALAPPDATA%."""
+        # Remove any legacy wintun.dll from user-writable mihomo_home if a trusted copy exists beside mihomo.exe
+        if self._resolve_trusted_wintun_dir(mihomo_bin) is not None:
+            legacy_wintun = self._home_dir / "wintun.dll"
+            if legacy_wintun.exists():
                 try:
-                    if not dst.exists() or dst.stat().st_size != wintun.stat().st_size:
-                        shutil.copy2(wintun, dst)
-                except OSError as exc:
-                    if not dst.exists():
-                        raise RuntimeError(f"Не удалось скопировать wintun.dll: {exc}") from exc
-                break
+                    legacy_wintun.unlink()
+                except OSError:
+                    pass
 
         geodata_dirs = [
             self._home_dir,
@@ -322,10 +352,10 @@ class GatewayEngine:
 
     def start(self, app_config: AppConfig) -> tuple[bool, str]:
         """Start CatAWG dispatcher with automatic port-conflict avoidance and transactional route rollback."""
-        self._stop_event.clear()
         with self._lock:
             if self._state in (GatewayState.RUNNING, GatewayState.STARTING):
                 return True, "Шлюз уже запущен."
+            self._stop_event.clear()
 
             self._state = GatewayState.STARTING
             self.last_error = ""
@@ -383,7 +413,7 @@ class GatewayEngine:
                 if self._stop_event.is_set():
                     raise _StartupCancelledError("Запуск отменён пользователем.")
 
-                self._runtime_config_path.write_text(gen.yaml_text, encoding="utf-8")
+                self._write_text_atomic(self._runtime_config_path, gen.yaml_text)
                 self._emit_log("INFO", f"Сгенерирован runtime-конфиг: {self._runtime_config_path}")
 
                 routes_modified = True
@@ -410,6 +440,9 @@ class GatewayEngine:
                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                     )
 
+                trusted_wintun_dir = self._resolve_trusted_wintun_dir(mihomo_bin)
+                proc_cwd = str(trusted_wintun_dir or mihomo_bin.parent)
+
                 self._job_object = ProcessJobObject()
                 proc = subprocess.Popen(
                     [
@@ -419,7 +452,7 @@ class GatewayEngine:
                         "-f",
                         str(self._runtime_config_path),
                     ],
-                    cwd=str(self._home_dir),
+                    cwd=proc_cwd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -557,8 +590,8 @@ class GatewayEngine:
                 and (self._home_dir / "geosite.dat").is_file()
             )
             gen = self._build_runtime_config(app_config, has_geodata)
+            self._write_text_atomic(self._runtime_config_path, gen.yaml_text)
             self.last_config_result = gen
-            self._runtime_config_path.write_text(gen.yaml_text, encoding="utf-8")
 
             if self._stop_event.is_set():
                 return False, "Операция отменена остановкой шлюза."
@@ -577,7 +610,9 @@ class GatewayEngine:
             )
 
             ok = self.api_client.reload_config(self._runtime_config_path)
-            if ok and not self._stop_event.is_set():
+            if self._stop_event.is_set():
+                return False, "Операция отменена остановкой шлюза."
+            if ok:
                 ok_m, msg_m = apply_intercept_metrics(
                     external_vpn_name=self.active_external_vpn.name if self.active_external_vpn else "",
                     original_metric=(
@@ -646,10 +681,11 @@ class GatewayEngine:
 
             # 4. Guarantee no orphaned child mihomo.exe keeps CatAWG alive (target exact PID first)
             if is_tun_adapter_present(TUN_DEVICE_NAME) and sys.platform == "win32":
+                taskkill_exe = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe")
                 kill_cmd = (
-                    ["taskkill.exe", "/PID", str(proc_pid), "/T", "/F"]
+                    [taskkill_exe, "/PID", str(proc_pid), "/T", "/F"]
                     if proc_pid
-                    else ["taskkill.exe", "/IM", "mihomo.exe", "/F"]
+                    else [taskkill_exe, "/IM", "mihomo.exe", "/F"]
                 )
                 try:
                     subprocess.run(

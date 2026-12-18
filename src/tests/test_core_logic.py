@@ -468,6 +468,69 @@ class TestCatAWGThreeModes(unittest.TestCase):
         restored = AppConfig.from_dict(cfg.to_dict())
         self.assertAlmostEqual(restored.last_core_check_ts, 1734000000.5)
 
+    def test_app_auto_updater_version_and_asset_selection(self) -> None:
+        """App updater compares semver/pre-release tags, enforces GitHub HTTPS allowlist, and persists timestamps."""
+        from core.app_updater import is_newer_version, is_trusted_github_url, pick_release_asset
+        from utils.formatting import format_traffic_mb_gb_tb, normalize_process_name, sanitize_domain
+
+        self.assertFalse(is_newer_version("v1.03", "1.03"))
+        self.assertFalse(is_newer_version("1.02", "1.03"))
+        self.assertFalse(is_newer_version("v1.03-beta1", "1.03"))
+        self.assertTrue(is_newer_version("1.03", "v1.03-beta1"))
+        self.assertTrue(is_newer_version("v1.04", "1.03"))
+        self.assertTrue(is_newer_version("1.03.1", "1.03"))
+        self.assertTrue(is_newer_version("v1.10", "1.03"))
+
+        self.assertTrue(is_trusted_github_url("https://github.com/CatGix/CatAWG/releases/download/v1.04/a.exe"))
+        self.assertFalse(is_trusted_github_url("http://github.com/CatGix/CatAWG/releases/download/v1.04/a.exe"))
+        self.assertFalse(is_trusted_github_url("https://evil.example.com/win.exe"))
+
+        assets = [
+            {"name": "evil.exe", "browser_download_url": "https://evil.example.com/win.exe"},
+            {
+                "name": "CatAWG_1.04_Windows_x64.exe",
+                "browser_download_url": "https://github.com/CatGix/CatAWG/releases/download/v1.04/CatAWG_1.04_Windows_x64.exe",
+            },
+            {
+                "name": "CatAWG-1.04-macOS-arm64.pkg",
+                "browser_download_url": "https://github.com/CatGix/CatAWG/releases/download/v1.04/CatAWG-1.04-macOS-arm64.pkg",
+            },
+        ]
+        win_name, win_url = pick_release_asset(assets, platform_name="win32", arch_name="amd64")
+        mac_name, mac_url = pick_release_asset(assets, platform_name="darwin", arch_name="arm64")
+        self.assertEqual(win_name, "CatAWG_1.04_Windows_x64.exe")
+        self.assertTrue(win_url.startswith("https://github.com/"))
+        self.assertEqual(mac_name, "CatAWG-1.04-macOS-arm64.pkg")
+        self.assertTrue(mac_url.startswith("https://github.com/"))
+
+        # Audit hardening regression checks
+        with self.assertRaises(ValueError):
+            sanitize_domain("2001:db8::1")
+        with self.assertRaises(ValueError):
+            sanitize_domain("foobar")
+        with self.assertRaises(ValueError):
+            normalize_process_name("app,DIRECT,x.exe")
+        with self.assertRaises(ValueError):
+            RoutingRule(rule_type=RuleType.DOMAIN, value="a.com,DIRECT", target=StreamType.TUNNEL_1)
+
+        self.assertEqual(format_traffic_mb_gb_tb(500), "< 0.1 МБ")
+        self.assertEqual(format_traffic_mb_gb_tb(int(1023.7 * 1024 * 1024)), "1 ГБ")
+
+        cfg = AppConfig(last_app_check_ts=1734000123.25, last_geo_check_ts=1734000456.5, ru_preset_enabled=False)
+        restored = AppConfig.from_dict(cfg.to_dict())
+        self.assertAlmostEqual(restored.last_app_check_ts, 1734000123.25)
+        self.assertAlmostEqual(restored.last_geo_check_ts, 1734000456.5)
+        res = generate_mihomo_config(
+            app_config=cfg,
+            physical_interface="Ethernet 3",
+            api_secret="sec",
+            has_geodata=True,
+            external_vpn_interface="AmneziaVPN",
+            external_vpn_dns=["100.64.0.1"],
+        )
+        parsed = yaml.safe_load(res.yaml_text)
+        self.assertNotIn(f"GEOSITE,category-ru,{DIRECT_PHYSICAL_PROXY_NAME}", parsed["rules"])
+
     def test_mode_3_all_direct_with_vpn_exception(self) -> None:
         """Mode 3 (ALL_DIRECT) must still apply user custom VPN exceptions before MATCH,DIRECT-PHYSICAL."""
         cfg = AppConfig(

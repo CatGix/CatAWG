@@ -74,15 +74,26 @@ class StreamTrafficSnapshot:
     total_upload_bytes: int = 0
 
 
+_TUNNEL_2_NAMES = frozenset((StreamType.TUNNEL_2.value, TUNNEL_2_PROXY_NAME))
+_TUNNEL_1_NAMES = frozenset((StreamType.TUNNEL_1.value, TUNNEL_1_PROXY_NAME))
+
+
 def _classify_chains(chains: list[str]) -> StreamType:
-    """Map Mihomo connection chains to one of our 3 independent streams."""
+    """Map Mihomo connection chains to one of our 3 independent streams (zero per-item .upper() on hot path)."""
     for raw in chains:
-        c = str(raw).upper()
+        c = raw if isinstance(raw, str) else str(raw)
         if c == DIRECT_PHYSICAL_PROXY_NAME:
             return StreamType.DIRECT
-        if c in (StreamType.TUNNEL_2.value, TUNNEL_2_PROXY_NAME):
+        if c in _TUNNEL_2_NAMES:
             return StreamType.TUNNEL_2
-        if c in (StreamType.TUNNEL_1.value, TUNNEL_1_PROXY_NAME):
+        if c in _TUNNEL_1_NAMES:
+            return StreamType.TUNNEL_1
+        cu = c.upper()
+        if cu == DIRECT_PHYSICAL_PROXY_NAME:
+            return StreamType.DIRECT
+        if cu in _TUNNEL_2_NAMES:
+            return StreamType.TUNNEL_2
+        if cu in _TUNNEL_1_NAMES:
             return StreamType.TUNNEL_1
     return StreamType.DIRECT
 
@@ -98,14 +109,16 @@ class ConnectionsTelemetryWorker(QThread):
         self._secret = secret
         self._running = True
         self._stop_evt = threading.Event()
+        self._ws_lock = threading.Lock()
         self._ws: Optional[websocket.WebSocket] = None
 
     def stop(self) -> None:
-        """Non-blocking stop: never call ws.close() synchronously on the GUI thread."""
+        """Non-blocking stop: abort even an in-flight connect() safely under lock."""
         self._running = False
         self._stop_evt.set()
-        ws = self._ws
-        self._ws = None
+        with self._ws_lock:
+            ws = self._ws
+            self._ws = None
         if ws is not None:
             def _abort_ws() -> None:
                 try:
@@ -128,9 +141,13 @@ class ConnectionsTelemetryWorker(QThread):
         while self._running:
             try:
                 ws = websocket.WebSocket()
-                ws.settimeout(30.0)
+                with self._ws_lock:
+                    if not self._running:
+                        return
+                    self._ws = ws
+                ws.settimeout(3.0)
                 ws.connect(url, http_proxy_host=None, http_proxy_port=None)
-                self._ws = ws
+                ws.settimeout(5.0)
                 prev_conn_bytes.clear()
                 last_ts = time.monotonic()
                 first_tick = True
@@ -222,14 +239,16 @@ class CoreLogWorker(QThread):
         self._secret = secret
         self._running = True
         self._stop_evt = threading.Event()
+        self._ws_lock = threading.Lock()
         self._ws: Optional[websocket.WebSocket] = None
 
     def stop(self) -> None:
-        """Non-blocking stop: never call ws.close() synchronously on the GUI thread."""
+        """Non-blocking stop: abort even an in-flight connect() safely under lock."""
         self._running = False
         self._stop_evt.set()
-        ws = self._ws
-        self._ws = None
+        with self._ws_lock:
+            ws = self._ws
+            self._ws = None
         if ws is not None:
             def _abort_ws() -> None:
                 try:
@@ -249,9 +268,13 @@ class CoreLogWorker(QThread):
         while self._running:
             try:
                 ws = websocket.WebSocket()
-                ws.settimeout(30.0)
+                with self._ws_lock:
+                    if not self._running:
+                        return
+                    self._ws = ws
+                ws.settimeout(3.0)
                 ws.connect(url, http_proxy_host=None, http_proxy_port=None)
-                self._ws = ws
+                ws.settimeout(5.0)
 
                 while self._running:
                     try:
@@ -341,11 +364,15 @@ class LatencyProbeWorker(QThread):
                 for stream in batch:
                     if not self._running:
                         return
-                    results[stream] = self._api.test_stream_latency(
-                        stream,
-                        has_tunnel_1=has_t1,
-                        has_tunnel_2=has_t2,
-                    )
+                    try:
+                        results[stream] = self._api.test_stream_latency(
+                            stream,
+                            has_tunnel_1=has_t1,
+                            has_tunnel_2=has_t2,
+                        )
+                    except Exception as exc:
+                        logger.debug("Latency probe error for %s: %s", stream, exc)
+                        results[stream] = None
                 if self._running and results:
                     self.latencies_ready.emit(results)
 
@@ -469,6 +496,8 @@ class _OsNetworkChangeListener:
                 self._mac_wake_w.send(b"\x01")
             except OSError:
                 pass
+        if self._mac_thread is not None and self._mac_thread.is_alive():
+            self._mac_thread.join(timeout=1.5)
         for s in (self._mac_rt_sock, self._mac_wake_r, self._mac_wake_w):
             if s is not None:
                 try:
@@ -560,9 +589,12 @@ class ExternalVpnWatcher(QThread):
                         if adapter is not None and (
                             not adapter.ipv4 or (not adapter.dns_servers and not adapter.has_default_route)
                         ):
-                            pending_handshake = True
+                            handshake_retries = getattr(self, "_handshake_retries", 0) + 1
+                            self._handshake_retries = handshake_retries
+                            pending_handshake = handshake_retries <= 8
                             adapter = None
                         else:
+                            self._handshake_retries = 0
                             pending_handshake = False
 
                         primary_dns = adapter.dns_servers[0] if (adapter and adapter.dns_servers) else ""
@@ -589,9 +621,9 @@ class ExternalVpnWatcher(QThread):
                 if not self._running:
                     return
 
-                # Sleep until OS network event fires (or short retry during VPN handshake)
+                # Sleep until OS network event fires (or bounded backoff retry during VPN handshake)
                 if pending_handshake:
-                    wait_sec: Optional[float] = 1.5
+                    wait_sec: Optional[float] = 1.5 * min(4, getattr(self, "_handshake_retries", 1))
                 elif event_driven:
                     wait_sec = None  # Pure event-driven: 0 wakeups/sec while idle!
                 else:

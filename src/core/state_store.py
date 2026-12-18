@@ -47,11 +47,15 @@ class StateStore:
 
     def save(self, config: AppConfig) -> None:
         with self._lock:
+            tmp_path: Path | None = None
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_path = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
                 payload = json.dumps(config.to_dict(), ensure_ascii=False, indent=2)
-                tmp_path.write_text(payload, encoding="utf-8")
+                with tmp_path.open("w", encoding="utf-8") as fp:
+                    fp.write(payload)
+                    fp.flush()
+                    os.fsync(fp.fileno())
                 for attempt in range(4):
                     try:
                         tmp_path.replace(self.path)
@@ -64,6 +68,8 @@ class StateStore:
                             return
                         time.sleep(0.035 * (attempt + 1))
             except Exception as exc:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
                 logger.warning("Failed to save state to %s: %s", self.path, exc)
 
     @staticmethod

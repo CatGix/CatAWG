@@ -562,27 +562,47 @@ def build_stylesheet(p: ThemePalette) -> str:
 
 
 def paint_paw_emblem(painter: QPainter, center: QPointF, radius: float, color: QColor | None = None) -> None:
-    """Draw a crisp white cat paw print emblem centered at `center` with outer scale `radius`."""
-    c = color or QColor("#FFFFFF")
+    """Draw the glowing green-and-orange split-route Y-arrow emblem centered at `center`."""
     cx, cy = center.x(), center.y()
     r = float(radius)
 
     painter.save()
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(c)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    # Main central pad
-    painter.drawEllipse(QPointF(cx, cy + r * 0.22), r * 0.44, r * 0.34)
+    left_path = QPainterPath()
+    left_path.moveTo(cx - r * 0.09, cy + r * 0.62)
+    left_path.quadTo(cx - r * 0.10, cy + r * 0.05, cx - r * 0.56, cy - r * 0.36)
 
-    # Four toe beans in an arc above the main pad
-    toes = (
-        (-0.52, -0.10, 0.16, 0.21),
-        (-0.19, -0.36, 0.17, 0.22),
-        (0.19, -0.36, 0.17, 0.22),
-        (0.52, -0.10, 0.16, 0.21),
-    )
-    for dx, dy, rx, ry in toes:
-        painter.drawEllipse(QPointF(cx + r * dx, cy + r * dy), r * rx, r * ry)
+    right_path = QPainterPath()
+    right_path.moveTo(cx + r * 0.09, cy + r * 0.62)
+    right_path.quadTo(cx + r * 0.10, cy + r * 0.05, cx + r * 0.56, cy - r * 0.36)
+
+    left_head = QPainterPath()
+    left_head.moveTo(cx - r * 0.66, cy - r * 0.06)
+    left_head.lineTo(cx - r * 0.62, cy - r * 0.44)
+    left_head.lineTo(cx - r * 0.24, cy - r * 0.42)
+
+    right_head = QPainterPath()
+    right_head.moveTo(cx + r * 0.24, cy - r * 0.42)
+    right_head.lineTo(cx + r * 0.62, cy - r * 0.44)
+    right_head.lineTo(cx + r * 0.66, cy - r * 0.06)
+
+    stroke_w = max(1.4, r * 0.20)
+    glow_w = stroke_w * 2.2
+
+    for path, head, glow_c, core_c in (
+        (left_path, left_head, QColor(16, 185, 129, 95), QColor("#10B981")),
+        (right_path, right_head, QColor(249, 115, 22, 95), QColor("#FF9233")),
+    ):
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(glow_c, glow_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawPath(path)
+        painter.drawPath(head)
+
+        painter.setPen(QPen(core_c, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawPath(path)
+        painter.drawPath(head)
+
     painter.restore()
 
 

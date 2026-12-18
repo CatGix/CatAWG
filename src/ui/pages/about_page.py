@@ -2,22 +2,78 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
+import tempfile
+import urllib.request
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
+    QIcon,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from ui.theme import ThemePalette, paint_paw_emblem
 from utils.i18n import tr
+
+
+class _UpdateCheckWorker(QThread):
+    """Checks GitHub releases/latest for a newer CatAWG version."""
+
+    result_ready = Signal(str, str, str)  # latest_tag, release_url, asset_download_url
+    error_occurred = Signal(str)
+
+    def run(self) -> None:
+        try:
+            req = urllib.request.Request(
+                "https://github.com/CatGix/CatAWG/releases/latest",
+                headers={"User-Agent": "CatAWG-Updater"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                final_url = resp.geturl()
+            tag = ""
+            if "/releases/tag/" in final_url:
+                tag = final_url.rsplit("/releases/tag/", 1)[-1].strip("/")
+            html_url = final_url if tag else "https://github.com/CatGix/CatAWG/releases"
+            self.result_ready.emit(tag, html_url, "")
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+
+class _UpdateDownloadWorker(QThread):
+    """Downloads the release asset to a temporary file."""
+
+    download_ready = Signal(str)  # local_file_path
+    error_occurred = Signal(str)
+
+    def __init__(self, url: str, filename: str, parent=None) -> None:
+        super().__init__(parent)
+        self._url = url
+        self._filename = filename
+
+    def run(self) -> None:
+        try:
+            target = os.path.join(tempfile.gettempdir(), self._filename)
+            req = urllib.request.Request(self._url, headers={"User-Agent": "CatAWG-Updater"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(target, "wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            self.download_ready.emit(target)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
 
 
 class BigCatLogoWidget(QWidget):
@@ -358,6 +414,15 @@ class AboutPage(QWidget):
         self._version_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self._version_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
+        self._check_updates_btn = QPushButton("Проверить обновления")
+        self._check_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_url: str | None = None
+        self._downloaded_path: str | None = None
+        self._update_worker: _UpdateCheckWorker | None = None
+        self._download_worker: _UpdateDownloadWorker | None = None
+        self._check_updates_btn.clicked.connect(self._on_update_btn_clicked)
+        root.addWidget(self._check_updates_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+
         root.addSpacing(8)
 
         self._desc_card = QFrame()
@@ -372,26 +437,291 @@ class AboutPage(QWidget):
         self._desc_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         card_layout.addWidget(self._desc_lbl)
 
+        links_row = QHBoxLayout()
+        links_row.setContentsMargins(0, 0, 0, 0)
+        links_row.setSpacing(8)
+
+        self._github_btn = QPushButton()
+        self._github_btn.setFixedSize(36, 36)
+        self._github_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._github_btn.setToolTip("https://github.com/CatGix/CatAWG")
+        self._github_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://github.com/CatGix/CatAWG"))
+        )
+        links_row.addWidget(self._github_btn)
+
+        self._tg_btn = QPushButton()
+        self._tg_btn.setFixedSize(36, 36)
+        self._tg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tg_btn.setToolTip("https://t.me/CatGix")
+        self._tg_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://t.me/CatGix"))
+        )
+        links_row.addWidget(self._tg_btn)
+        links_row.addStretch()
+
+        card_layout.addLayout(links_row)
+
         root.addWidget(self._desc_card, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        root.addSpacing(8)
+        self._company_lbl = QLabel()
+        self._company_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._company_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(self._company_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+
         root.addStretch()
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
+        self.retranslate_ui()
         self.apply_theme(palette)
 
+    @staticmethod
+    def _make_github_icon(color: str, size: int = 22) -> QIcon:
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.scale(size / 24.0, size / 24.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+
+        path = QPainterPath()
+        # GitHub Octocat mark in 24x24 viewBox
+        path.moveTo(12.0, 2.0)
+        path.cubicTo(6.48, 2.0, 2.0, 6.48, 2.0, 12.0)
+        path.cubicTo(2.0, 16.42, 4.87, 20.17, 8.84, 21.5)
+        path.cubicTo(9.34, 21.58, 9.52, 21.28, 9.52, 21.02)
+        path.cubicTo(9.52, 20.79, 9.51, 20.17, 9.51, 19.35)
+        path.cubicTo(6.73, 19.95, 6.14, 18.01, 6.14, 18.01)
+        path.cubicTo(5.68, 16.86, 5.03, 16.55, 5.03, 16.55)
+        path.cubicTo(4.12, 15.93, 5.1, 15.94, 5.1, 15.94)
+        path.cubicTo(6.1, 16.01, 6.63, 16.97, 6.63, 16.97)
+        path.cubicTo(7.52, 18.5, 8.97, 18.06, 9.54, 17.8)
+        path.cubicTo(9.63, 17.15, 9.89, 16.71, 10.18, 16.46)
+        path.cubicTo(7.95, 16.21, 5.62, 15.35, 5.62, 11.5)
+        path.cubicTo(5.62, 10.4, 6.01, 9.51, 6.65, 8.81)
+        path.cubicTo(6.55, 8.56, 6.2, 7.53, 6.75, 6.14)
+        path.cubicTo(6.75, 6.14, 7.59, 5.87, 9.5, 7.16)
+        path.cubicTo(10.3, 6.94, 11.15, 6.83, 12.0, 6.83)
+        path.cubicTo(12.85, 6.83, 13.7, 6.94, 14.5, 7.16)
+        path.cubicTo(16.41, 5.87, 17.25, 6.14, 17.25, 6.14)
+        path.cubicTo(17.8, 7.53, 17.45, 8.56, 17.35, 8.81)
+        path.cubicTo(17.99, 9.51, 18.38, 10.4, 18.38, 11.5)
+        path.cubicTo(18.38, 15.36, 16.04, 16.21, 13.81, 16.45)
+        path.cubicTo(14.17, 16.76, 14.49, 17.37, 14.49, 18.31)
+        path.cubicTo(14.49, 19.65, 14.48, 20.73, 14.48, 21.02)
+        path.cubicTo(14.48, 21.28, 14.66, 21.59, 15.17, 21.5)
+        path.cubicTo(19.14, 20.17, 22.0, 16.42, 22.0, 12.0)
+        path.cubicTo(22.0, 6.48, 17.52, 2.0, 12.0, 2.0)
+        path.closeSubpath()
+
+        painter.drawPath(path)
+        painter.end()
+        return QIcon(pixmap)
+
+    @staticmethod
+    def _make_telegram_icon(color: str, size: int = 22) -> QIcon:
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.scale(size / 24.0, size / 24.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+
+        path = QPainterPath()
+        # Telegram paper-plane mark in 24x24 viewBox
+        path.moveTo(21.5, 4.2)
+        path.lineTo(2.8, 11.4)
+        path.cubicTo(1.5, 11.9, 1.5, 12.7, 2.5, 13.0)
+        path.lineTo(7.3, 14.5)
+        path.lineTo(18.4, 7.5)
+        path.cubicTo(18.9, 7.2, 19.4, 7.4, 19.0, 7.8)
+        path.lineTo(10.0, 15.9)
+        path.lineTo(9.7, 20.4)
+        path.cubicTo(10.2, 20.4, 10.4, 20.2, 10.7, 19.9)
+        path.lineTo(13.0, 17.7)
+        path.lineTo(17.8, 21.2)
+        path.cubicTo(18.7, 21.7, 19.3, 21.4, 19.5, 20.4)
+        path.lineTo(22.6, 5.7)
+        path.cubicTo(22.9, 4.4, 22.1, 3.9, 21.5, 4.2)
+        path.closeSubpath()
+
+        painter.drawPath(path)
+        painter.end()
+        return QIcon(pixmap)
+
+    def _on_update_btn_clicked(self) -> None:
+        if self._downloaded_path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._downloaded_path))
+            return
+        if self._update_url:
+            QDesktopServices.openUrl(QUrl(self._update_url))
+            return
+        if (self._update_worker is not None and self._update_worker.isRunning()) or (
+            self._download_worker is not None and self._download_worker.isRunning()
+        ):
+            return
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        self._check_updates_btn.setEnabled(False)
+        self._check_updates_btn.setToolTip("")
+        self._check_updates_btn.setText("Checking..." if en else "Проверка...")
+        worker = _UpdateCheckWorker(self)
+        worker.result_ready.connect(self._on_update_result)
+        worker.error_occurred.connect(self._on_update_error)
+        worker.finished.connect(worker.deleteLater)
+        self._update_worker = worker
+        worker.start()
+
+    @staticmethod
+    def _parse_ver(v: str) -> tuple[int, ...]:
+        cleaned = v.lstrip("vV").strip()
+        parts = []
+        for p in cleaned.split("."):
+            digits = "".join(ch for ch in p if ch.isdigit())
+            parts.append(int(digits) if digits else 0)
+        return tuple(parts)
+
+    def _set_install_btn_style(self, text: str) -> None:
+        self._check_updates_btn.setText(text)
+        self._check_updates_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                font-size: 13px;
+                font-weight: 700;
+                color: #FFFFFF;
+                background: {self._palette.accent};
+                border: 1px solid {self._palette.accent};
+                border-radius: 8px;
+                padding: 6px 16px;
+            }}
+            QPushButton:hover {{
+                opacity: 0.9;
+            }}
+            """
+        )
+
+    def _on_update_result(self, tag: str, html_url: str, asset_url: str) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        self._update_worker = None
+        current_ver = self._parse_ver("1.03")
+        latest_ver = self._parse_ver(tag)
+        if tag and latest_ver > current_ver:
+            if asset_url:
+                self._check_updates_btn.setText("Downloading..." if en else "Идёт скачивание...")
+                filename = os.path.basename(asset_url.split("?")[0]) or f"CatAWG_{tag}.exe"
+                dl = _UpdateDownloadWorker(asset_url, filename, self)
+                dl.download_ready.connect(lambda path: self._on_download_ready(tag, path))
+                dl.error_occurred.connect(lambda err: self._on_download_error(tag, html_url, err))
+                dl.finished.connect(dl.deleteLater)
+                self._download_worker = dl
+                dl.start()
+            else:
+                self._update_url = html_url
+                self._check_updates_btn.setEnabled(True)
+                self._set_install_btn_style(
+                    f"Install update ({tag})" if en else f"Установить обновление ({tag})"
+                )
+        else:
+            self._update_url = None
+            self._downloaded_path = None
+            self._check_updates_btn.setEnabled(True)
+            self._check_updates_btn.setText("No new versions" if en else "Новых версий нет")
+
+    def _on_download_ready(self, tag: str, path: str) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        self._download_worker = None
+        self._downloaded_path = path
+        self._check_updates_btn.setEnabled(True)
+        self._set_install_btn_style(
+            f"Install update ({tag})" if en else f"Установить обновление ({tag})"
+        )
+
+    def _on_download_error(self, tag: str, html_url: str, err: str) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        self._download_worker = None
+        self._update_url = html_url
+        self._check_updates_btn.setEnabled(True)
+        self._check_updates_btn.setToolTip(err)
+        self._set_install_btn_style(
+            f"Install update ({tag})" if en else f"Установить обновление ({tag})"
+        )
+
+    def _on_update_error(self, err: str) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        self._update_worker = None
+        self._check_updates_btn.setEnabled(True)
+        self._check_updates_btn.setToolTip(err)
+        self._check_updates_btn.setText("Check error" if en else "Ошибка проверки")
+
     def retranslate_ui(self) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
         self._version_lbl.setText(tr("about_version"))
+        if not self._update_url:
+            self._check_updates_btn.setText("Check for updates" if en else "Проверить обновления")
         self._desc_lbl.setText(tr("about_desc"))
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self._logo.apply_theme(palette)
         self._wordmark_lbl.setStyleSheet(
-            f"font-size: 28px; font-weight: 800; letter-spacing: 2px; color: {palette.text_primary};"
+            f"font-size: 32px; font-weight: 800; letter-spacing: 2px; color: {palette.text_primary};"
         )
         self._version_lbl.setStyleSheet(
-            f"font-size: 14px; font-weight: 600; letter-spacing: 1.5px; color: {palette.accent};"
+            f"font-size: 17px; font-weight: 600; letter-spacing: 1.5px; color: {palette.accent};"
+        )
+        self._check_updates_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                font-size: 13px;
+                font-weight: 600;
+                color: {palette.text_secondary};
+                background: transparent;
+                border: 1px solid {palette.text_secondary};
+                border-radius: 8px;
+                padding: 5px 14px;
+            }}
+            QPushButton:hover {{
+                color: {palette.accent};
+                border-color: {palette.accent};
+                background: rgba(128, 128, 128, 0.10);
+            }}
+            """
         )
         self._desc_lbl.setStyleSheet(
             f"font-size: 14px; line-height: 1.5; color: {palette.text_secondary};"
+        )
+        btn_style = f"""
+            QPushButton {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 8px;
+            }}
+            QPushButton:hover {{
+                background: rgba(128, 128, 128, 0.12);
+                border-color: {palette.accent};
+            }}
+        """
+        self._github_btn.setIcon(self._make_github_icon(palette.text_secondary))
+        self._github_btn.setIconSize(self._github_btn.size() * 0.62)
+        self._github_btn.setStyleSheet(btn_style)
+
+        self._tg_btn.setIcon(self._make_telegram_icon(palette.text_secondary))
+        self._tg_btn.setIconSize(self._tg_btn.size() * 0.62)
+        self._tg_btn.setStyleSheet(btn_style)
+        self._company_lbl.setText(
+            f'<span style="color: {palette.text_primary};">Cat</span>'
+            f'<span style="color: {palette.accent};">Gix</span>'
+        )
+        self._company_lbl.setStyleSheet(
+            "font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif; "
+            "font-size: 38px; font-weight: 800; letter-spacing: 5px;"
         )

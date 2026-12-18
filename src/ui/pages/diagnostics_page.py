@@ -6,7 +6,7 @@ from collections import deque
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,36 +15,16 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from config_builder.models import AppConfig, StreamType
-from network.route_tester import RouteTestResult, test_route
+from config_builder.models import AppConfig
 from ui.theme import ThemePalette
 from ui.widgets.flow_layout import FlowLayout
 from utils.i18n import get_language
-
-
-class _RouteTestWorker(QThread):
-    """Runs test_route (including optional DNS resolution) off the GUI thread."""
-
-    result_ready = Signal(object)  # RouteTestResult
-    error_occurred = Signal(str)
-
-    def __init__(self, kwargs: dict[str, object], parent=None) -> None:
-        super().__init__(parent)
-        self._kwargs = kwargs
-
-    def run(self) -> None:
-        try:
-            res = test_route(**self._kwargs)  # type: ignore[arg-type]
-            self.result_ready.emit(res)
-        except Exception as exc:
-            self.error_occurred.emit(str(exc))
 
 
 class DiagnosticsPage(QWidget):
@@ -68,7 +48,8 @@ class DiagnosticsPage(QWidget):
 
         # O(1) bounded ring buffer + batched UI flush (eliminates GUI jank under 200+ logs/sec)
         self._log_buffer: deque[tuple[str, str, str]] = deque(maxlen=2000)
-        self._pending_batch: list[tuple[str, str, str]] = []
+        self._pending_batch: deque[tuple[str, str, str]] = deque(maxlen=2000)
+        self._cached_search_lower: str = ""
         self._dirty_while_hidden = False
         self._active_level_filter = "ALL"
         self._last_route_result: Optional[RouteTestResult] = None
@@ -95,15 +76,10 @@ class DiagnosticsPage(QWidget):
         h_col = QVBoxLayout(h_box)
         h_col.setContentsMargins(0, 0, 0, 0)
         h_col.setSpacing(2)
-        self._title_lbl = QLabel("Диагностика и логи ядра")
+        self._title_lbl = QLabel("Диагностика")
         self._title_lbl.setObjectName("PageTitle")
         self._title_lbl.setWordWrap(True)
-        self._subtitle_lbl = QLabel("Проверка маршрута для любого домена/IP/приложения и живой поток событий Mihomo")
-        self._subtitle_lbl.setObjectName("MutedLabel")
-        self._subtitle_lbl.setWordWrap(True)
-        self._subtitle_lbl.setMinimumWidth(0)
         h_col.addWidget(self._title_lbl)
-        h_col.addWidget(self._subtitle_lbl)
         header.addWidget(h_box)
 
         self._preview_btn = QPushButton("📄 Просмотр runtime_config.yaml")
@@ -111,57 +87,6 @@ class DiagnosticsPage(QWidget):
         self._preview_btn.clicked.connect(self.preview_config_requested.emit)
         header.addWidget(self._preview_btn)
         root.addLayout(header)
-
-        # Route Tester Card
-        tester_card = QFrame()
-        tester_card.setObjectName("Card")
-        t_layout = QVBoxLayout(tester_card)
-        t_layout.setContentsMargins(18, 16, 18, 16)
-        t_layout.setSpacing(12)
-
-        self._t_title = QLabel("Проверка маршрута (куда пойдёт трафик)")
-        self._t_title.setObjectName("SectionTitle")
-        t_layout.addWidget(self._t_title)
-
-        query_row = QHBoxLayout()
-        query_row.setSpacing(10)
-        self._query_input = QLineEdit()
-        self._query_input.setPlaceholderText(
-            "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
-        )
-        self._query_input.returnPressed.connect(self._run_route_test)
-        query_row.addWidget(self._query_input, 1)
-
-        self._test_btn = QPushButton("🔎 Проверить маршрут")
-        self._test_btn.setObjectName("PrimaryButton")
-        self._test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._test_btn.clicked.connect(self._run_route_test)
-        query_row.addWidget(self._test_btn)
-        t_layout.addLayout(query_row)
-
-        # Result container
-        self._result_frame = QFrame()
-        self._result_frame.setObjectName("CardAlt")
-        res_layout = QVBoxLayout(self._result_frame)
-        res_layout.setContentsMargins(14, 12, 14, 12)
-        res_layout.setSpacing(6)
-
-        top_verdict = QHBoxLayout()
-        self._verdict_badge = QLabel("")
-        top_verdict.addWidget(self._verdict_badge)
-        self._verdict_node = QLabel("")
-        self._verdict_node.setStyleSheet("font-weight: 700; font-size: 14px;")
-        top_verdict.addWidget(self._verdict_node, 1)
-        res_layout.addLayout(top_verdict)
-
-        self._verdict_details = QLabel("")
-        self._verdict_details.setWordWrap(True)
-        self._verdict_details.setStyleSheet("font-size: 12px;")
-        res_layout.addWidget(self._verdict_details)
-
-        self._result_frame.hide()
-        t_layout.addWidget(self._result_frame)
-        root.addWidget(tester_card)
 
         # Live Core Logs Card
         logs_card = QFrame()
@@ -187,7 +112,7 @@ class DiagnosticsPage(QWidget):
         self._log_search = QLineEdit()
         self._log_search.setPlaceholderText("Фильтр текста...")
         self._log_search.setFixedWidth(155)
-        self._log_search.textChanged.connect(lambda _txt: self._search_debounce.start())
+        self._log_search.textChanged.connect(self._on_search_text_changed)
         log_toolbar.addWidget(self._log_search)
 
         self._autoscroll_chk = QCheckBox("Автопрокрутка")
@@ -235,24 +160,10 @@ class DiagnosticsPage(QWidget):
 
     def retranslate_ui(self) -> None:
         en = get_language() == "en"
-        self._title_lbl.setText("Diagnostics & Core Logs" if en else "Диагностика и логи ядра")
-        self._subtitle_lbl.setText(
-            "Check routing for any domain/IP/.exe and view live Mihomo events"
-            if en
-            else "Проверка маршрута для любого домена/IP/.exe и живой поток событий Mihomo"
-        )
+        self._title_lbl.setText("Diagnostics" if en else "Диагностика")
         self._preview_btn.setText(
             "📄 View runtime_config.yaml" if en else "📄 Просмотр runtime_config.yaml"
         )
-        self._t_title.setText(
-            "Route Check (where traffic will go)" if en else "Проверка маршрута (куда пойдёт трафик)"
-        )
-        self._query_input.setPlaceholderText(
-            "Enter domain, IP or app (e.g. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
-            if en
-            else "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
-        )
-        self._test_btn.setText("🔎 Check Route" if en else "🔎 Проверить маршрут")
         self._log_title.setText("Live Mihomo Core Log" if en else "Живой лог ядра Mihomo")
         self._filter_buttons["ALL"].setText("All" if en else "Все")
         self._filter_buttons["ERROR"].setText("Errors" if en else "Ошибки")
@@ -261,16 +172,12 @@ class DiagnosticsPage(QWidget):
         self._refresh_pause_button()
         self._copy_btn.setText("Copy" if en else "Копировать")
         self._clear_btn.setText("Clear" if en else "Очистить")
-        if self._result_frame.isVisible() and self._query_input.text().strip():
-            self._run_route_test()
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self._fmt_cache = self._build_color_format_cache()
         self._refresh_filter_buttons()
         self._refresh_pause_button()
-        if self._last_route_result is not None and self._result_frame.isVisible():
-            self._display_route_result(self._last_route_result)
         if self.isVisible():
             self._rerender_logs()
         else:
@@ -443,6 +350,10 @@ class DiagnosticsPage(QWidget):
             if not self._flush_timer.isActive():
                 self._flush_timer.start()
 
+    def _on_search_text_changed(self, text: str) -> None:
+        self._cached_search_lower = text.strip().lower()
+        self._search_debounce.start()
+
     def _matches_filter(self, level: str, message: str) -> bool:
         if self._active_level_filter != "ALL":
             if self._active_level_filter == "ERROR":
@@ -450,7 +361,7 @@ class DiagnosticsPage(QWidget):
                     return False
             elif level != self._active_level_filter:
                 return False
-        search = self._log_search.text().strip().lower()
+        search = self._cached_search_lower
         if search and search not in message.lower() and search not in level.lower():
             return False
         return True
@@ -474,8 +385,8 @@ class DiagnosticsPage(QWidget):
     def _flush_pending_logs(self) -> None:
         if not self._pending_batch:
             return
-        batch = self._pending_batch
-        self._pending_batch = []
+        batch = list(self._pending_batch)
+        self._pending_batch.clear()
         fmts = self._fmt_cache or self._build_color_format_cache()
 
         cursor = self._log_view.textCursor()

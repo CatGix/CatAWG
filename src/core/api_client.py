@@ -31,20 +31,31 @@ class MihomoApiClient:
         self._lock = threading.RLock()
         self.port = port
         self.secret = secret
-        self._session = requests.Session()
-        self._session.trust_env = False  # Ignore HTTP_PROXY / HTTPS_PROXY env vars
-        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
-        self._session.mount("http://", adapter)
-        self._session.mount("https://", adapter)
+        self._local = threading.local()
+        self._sessions: list[requests.Session] = []
 
     def _get_session(self) -> requests.Session:
-        return self._session
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False  # Ignore HTTP_PROXY / HTTPS_PROXY env vars
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._local.session = sess
+            with self._lock:
+                self._sessions.append(sess)
+        return sess
 
     def close(self) -> None:
-        try:
-            self._session.close()
-        except Exception:
-            pass
+        with self._lock:
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def _endpoint_and_headers(self) -> tuple[str, dict[str, str]]:
         with self._lock:
@@ -91,8 +102,9 @@ class MihomoApiClient:
                 timeout=2.0,
             )
             if resp.status_code == 200:
-                return resp.json()
-        except (requests.RequestException, ValueError):
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+        except (requests.RequestException, ValueError, TypeError):
             pass
         return None
 
@@ -106,8 +118,11 @@ class MihomoApiClient:
                 timeout=3.0,
             )
             if resp.status_code == 200:
-                return resp.json().get("proxies", {})
-        except (requests.RequestException, ValueError) as exc:
+                data = resp.json()
+                if isinstance(data, dict):
+                    proxies = data.get("proxies")
+                    return proxies if isinstance(proxies, dict) else {}
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
             logger.debug("get_proxies failed: %s", exc)
         return {}
 
@@ -129,9 +144,11 @@ class MihomoApiClient:
                 timeout=(timeout_ms / 1000.0) + 1.2,
             )
             if resp.status_code == 200:
-                delay = resp.json().get("delay")
-                return int(delay) if delay is not None else None
-        except (requests.RequestException, ValueError):
+                data = resp.json()
+                if isinstance(data, dict):
+                    delay = data.get("delay")
+                    return int(delay) if delay is not None else None
+        except (requests.RequestException, ValueError, TypeError, AttributeError):
             pass
         return None
 
@@ -197,6 +214,20 @@ class MihomoApiClient:
             )
         except requests.RequestException:
             pass
+
+    def flush_fakeip_cache(self, timeout: float = 1.5) -> bool:
+        """Flush Mihomo's in-memory Fake-IP DNS mapping cache."""
+        base, headers = self._endpoint_and_headers()
+        try:
+            resp = self._get_session().post(
+                f"{base}/cache/fakeip/flush",
+                headers=headers,
+                proxies=_NO_PROXY,
+                timeout=timeout,
+            )
+            return resp.status_code in (200, 204)
+        except requests.RequestException:
+            return False
 
     def disable_tun(self, timeout: float = 1.2) -> bool:
         """Cleanly close CatAWG inside Mihomo (sing-tun Close) before stopping the process."""

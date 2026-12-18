@@ -5,7 +5,8 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
-from PySide6.QtCore import QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, Qt, QThread, QTimer, Signal
+from network.route_tester import RouteTestResult, test_route
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
@@ -210,12 +211,31 @@ class ModeOptionCard(QFrame):
             )
 
 
+class _RouteTestWorker(QThread):
+    """Runs test_route (including optional DNS resolution) off the GUI thread."""
+
+    result_ready = Signal(object)  # RouteTestResult
+    error_occurred = Signal(str)
+
+    def __init__(self, kwargs: dict[str, object], parent=None) -> None:
+        super().__init__(parent)
+        self._kwargs = kwargs
+
+    def run(self) -> None:
+        try:
+            res = test_route(**self._kwargs)  # type: ignore[arg-type]
+            self.result_ready.emit(res)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+
 class RoutingPage(QWidget):
     """3-mode routing selector with a dedicated read-only YAML settings tab."""
 
     mode_changed = Signal(object)  # RoutingMode
     config_changed = Signal()
     yaml_tab_opened = Signal()
+    reset_routes_requested = Signal()
 
     def __init__(self, config: AppConfig, palette: ThemePalette, parent=None) -> None:
         super().__init__(parent)
@@ -265,7 +285,75 @@ class RoutingPage(QWidget):
         tab_layout.addWidget(self._tab_yaml_btn)
         tab_box.hide()
         header_row.addWidget(tab_box)
+
+        self._reset_routes_btn = QPushButton("🔄 Сброс маршрутов")
+        self._reset_routes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reset_routes_btn.setFixedHeight(34)
+        self._reset_routes_btn.setToolTip(
+            "Закрыть зависшие соединения, очистить кэш Fake-IP / DNS и обновить маршруты"
+        )
+        self._reset_routes_btn.clicked.connect(self.reset_routes_requested.emit)
+        header_row.addWidget(self._reset_routes_btn, 0, Qt.AlignmentFlag.AlignTop)
+
         root.addLayout(header_row)
+
+        # Route Tester Card
+        self._route_worker: Optional[_RouteTestWorker] = None
+        self._physical_interface = ""
+        self._external_vpn_interface = ""
+        self._external_vpn_dns: list[str] = []
+        self._external_vpn_host_cidrs: list[str] = []
+        self._gateway_running = False
+        self._has_geodata = False
+
+        tester_card = QFrame()
+        tester_card.setObjectName("Card")
+        t_layout = QVBoxLayout(tester_card)
+        t_layout.setContentsMargins(18, 16, 18, 16)
+        t_layout.setSpacing(12)
+
+        self._t_title = QLabel("Проверка маршрута (куда пойдёт трафик)")
+        self._t_title.setObjectName("SectionTitle")
+        t_layout.addWidget(self._t_title)
+
+        query_row = QHBoxLayout()
+        query_row.setSpacing(10)
+        self._query_input = QLineEdit()
+        self._query_input.setPlaceholderText(
+            "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
+        )
+        self._query_input.returnPressed.connect(self._run_route_test)
+        query_row.addWidget(self._query_input, 1)
+
+        self._test_btn = QPushButton("🔎 Проверить маршрут")
+        self._test_btn.setObjectName("PrimaryButton")
+        self._test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._test_btn.clicked.connect(self._run_route_test)
+        query_row.addWidget(self._test_btn)
+        t_layout.addLayout(query_row)
+
+        self._result_frame = QFrame()
+        self._result_frame.setObjectName("CardAlt")
+        res_layout = QVBoxLayout(self._result_frame)
+        res_layout.setContentsMargins(14, 12, 14, 12)
+        res_layout.setSpacing(6)
+
+        top_verdict = QHBoxLayout()
+        self._verdict_badge = QLabel("")
+        top_verdict.addWidget(self._verdict_badge)
+        self._verdict_node = QLabel("")
+        self._verdict_node.setStyleSheet("font-weight: 700; font-size: 14px;")
+        top_verdict.addWidget(self._verdict_node, 1)
+        res_layout.addLayout(top_verdict)
+
+        self._verdict_details = QLabel("")
+        self._verdict_details.setWordWrap(True)
+        self._verdict_details.setStyleSheet("font-size: 12px;")
+        res_layout.addWidget(self._verdict_details)
+
+        self._result_frame.hide()
+        t_layout.addWidget(self._result_frame)
+        root.addWidget(tester_card)
 
         # Sub-pages stack
         self._sub_stack = QStackedWidget()
@@ -1076,10 +1164,134 @@ class RoutingPage(QWidget):
 
             self._list_layout.addWidget(row_frame)
 
+    def set_runtime_context(
+        self,
+        physical_interface: str = "",
+        gateway_running: bool = False,
+        external_vpn_interface: str = "",
+        external_vpn_host_cidrs: Optional[list[str]] = None,
+        external_vpn_dns: Optional[list[str]] = None,
+        has_geodata: bool = False,
+    ) -> None:
+        self._physical_interface = physical_interface
+        self._gateway_running = gateway_running
+        self._external_vpn_interface = external_vpn_interface
+        self._external_vpn_host_cidrs = list(external_vpn_host_cidrs or [])
+        self._external_vpn_dns = list(external_vpn_dns or [])
+        self._has_geodata = has_geodata
+
+    def _run_route_test(self) -> None:
+        query = self._query_input.text().strip()
+        if not query:
+            return
+        if self._route_worker is not None and self._route_worker.isRunning():
+            return
+        self._test_btn.setEnabled(False)
+        worker = _RouteTestWorker(
+            {
+                "raw_query": query,
+                "app_config": self._config,
+                "physical_interface": self._physical_interface,
+                "gateway_running": self._gateway_running,
+                "external_vpn_interface": self._external_vpn_interface,
+                "external_vpn_host_cidrs": list(self._external_vpn_host_cidrs),
+                "external_vpn_dns": list(self._external_vpn_dns),
+                "has_geodata": self._has_geodata,
+            },
+            parent=self,
+        )
+        worker.result_ready.connect(self._on_route_test_result)
+        worker.error_occurred.connect(self._on_route_test_error)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_route_worker_finished)
+        self._route_worker = worker
+        worker.start()
+
+    def _on_route_worker_finished(self) -> None:
+        self._route_worker = None
+        self._test_btn.setEnabled(True)
+
+    def _on_route_test_result(self, res: RouteTestResult) -> None:
+        self._display_route_result(res)
+
+    def _on_route_test_error(self, err: str) -> None:
+        from utils.i18n import get_language
+        title = "Route Check" if get_language() == "en" else "Проверка маршрута"
+        QMessageBox.warning(self, title, err)
+
+    def _display_route_result(self, res: RouteTestResult) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        p = self._palette
+        if res.is_rejected:
+            fg, bg = p.danger, p.danger_bg
+            badge_txt = " REJECT "
+        else:
+            colors = {
+                StreamType.DIRECT: (p.direct_color, p.direct_bg),
+                StreamType.TUNNEL_1: (p.tunnel1_color, p.tunnel1_bg),
+                StreamType.TUNNEL_2: (p.tunnel2_color, p.tunnel2_bg),
+            }
+            fg, bg = colors[res.target_stream]
+            badge_txt = f" {res.target_stream.value} "
+
+        self._verdict_badge.setText(badge_txt)
+        self._verdict_badge.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border: 1.5px solid {fg}; "
+            "border-radius: 8px; padding: 3px 10px; font-weight: 700; font-size: 12px;"
+        )
+        self._verdict_node.setText(res.egress_node)
+
+        ips_str = ", ".join(res.resolved_ips) if res.resolved_ips else "—"
+        if en:
+            lines = [
+                f"<b>Target:</b> {res.normalized_query}   |   <b>IP:</b> {ips_str}",
+                f"<b>Matched rule:</b> <code>{res.matched_rule}</code> ({res.layer_name})",
+                f"<b>Egress interface:</b> {res.egress_interface}",
+                f"<b>DNS resolver:</b> {res.dns_resolver}",
+            ]
+            if res.notes:
+                lines.append(f"<b>Note:</b> {res.notes}")
+        else:
+            lines = [
+                f"<b>Объект:</b> {res.normalized_query}   |   <b>IP:</b> {ips_str}",
+                f"<b>Сработавшее правило:</b> <code>{res.matched_rule}</code> ({res.layer_name})",
+                f"<b>Интерфейс выхода:</b> {res.egress_interface}",
+                f"<b>DNS-резолвер:</b> {res.dns_resolver}",
+            ]
+            if res.notes:
+                lines.append(f"<b>Примечание:</b> {res.notes}")
+        self._verdict_details.setText("<br>".join(lines))
+        self._result_frame.show()
+
+    def set_reset_routes_busy(self, busy: bool) -> None:
+        from utils.i18n import get_language
+        en = get_language() == "en"
+        self._reset_routes_btn.setEnabled(not busy)
+        if busy:
+            self._reset_routes_btn.setText("⏳ Resetting..." if en else "⏳ Сброс...")
+        else:
+            self._reset_routes_btn.setText("🔄 Reset Routes" if en else "🔄 Сброс маршрутов")
+
     def retranslate_ui(self) -> None:
         from utils.i18n import get_language
         en = get_language() == "en"
         self._title_lbl.setText("Traffic Routing" if en else "Маршрутизация трафика")
+        self._reset_routes_btn.setText("🔄 Reset Routes" if en else "🔄 Сброс маршрутов")
+        self._reset_routes_btn.setToolTip(
+            "Close hung connections, flush Fake-IP / DNS cache, and reload routes"
+            if en
+            else "Закрыть зависшие соединения, очистить кэш Fake-IP / DNS и обновить маршруты"
+        )
+        self._t_title.setText(
+            "Route Check (where traffic will go)" if en else "Проверка маршрута (куда пойдёт трафик)"
+        )
+        self._query_input.setPlaceholderText(
+            "Enter domain, IP or app (e.g. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
+            if en
+            else "Введите домен, IP или программу (напр. sberbank.ru, chatgpt.com, youtube.com, discord.exe)"
+        )
+        self._test_btn.setText("🔎 Check Route" if en else "🔎 Проверить маршрут")
         self._subtitle_lbl.setText(
             "Choose one of three modes — switching applies immediately without dropping connections."
             if en else

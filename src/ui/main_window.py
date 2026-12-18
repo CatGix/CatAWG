@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QResizeEvent
+from PySide6.QtCore import QPointF, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -19,6 +22,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressDialog,
     QPushButton,
     QStackedWidget,
     QSystemTrayIcon,
@@ -28,6 +32,12 @@ from PySide6.QtWidgets import (
 
 from config_builder.generator import generate_mihomo_config
 from config_builder.models import AppConfig, RoutingMode, StreamType
+from core.app_updater import (
+    APP_VERSION,
+    AppUpdateCheckWorker,
+    AppUpdateDownloadWorker,
+    is_newer_version,
+)
 from core.engine import GatewayEngine, GatewayState
 from core.state_store import StateStore
 from core.traffic_stats import TrafficStatsStore
@@ -125,6 +135,36 @@ class GatewayActionWorker(QThread):
         self.finished_result.emit(self._action, ok, msg)
 
 
+class RouteResetWorker(QThread):
+    """Closes active Mihomo connections, flushes Fake-IP & OS DNS caches off the GUI thread."""
+
+    finished_reset = Signal(bool, str)
+
+    def __init__(self, engine: GatewayEngine, running: bool, parent=None) -> None:
+        super().__init__(parent)
+        self._engine = engine
+        self._running = running
+
+    def run(self) -> None:
+        try:
+            if self._running:
+                self._engine.api_client.close_all_connections(timeout=1.5)
+                self._engine.api_client.flush_fakeip_cache(timeout=1.5)
+            if sys.platform == "win32":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.run(
+                    ["ipconfig", "/flushdns"],
+                    capture_output=True,
+                    creationflags=flags,
+                    timeout=5,
+                )
+            elif sys.platform == "darwin":
+                subprocess.run(["dscacheutil", "-flushcache"], capture_output=True, timeout=5)
+            self.finished_reset.emit(True, "Соединения, кэш Fake-IP и DNS-кэш ОС сброшены.")
+        except Exception as exc:
+            self.finished_reset.emit(False, str(exc))
+
+
 class ConfigPreviewDialog(QDialog):
     """Modal viewer displaying the generated loop-safe runtime_config.yaml."""
 
@@ -205,10 +245,16 @@ class MainWindow(QMainWindow):
         self._stop_worker: Optional[GatewayActionWorker] = None
         self._env_worker: Optional[EnvRefreshWorker] = None
         self._geo_worker: Optional[GeodataUpdateWorker] = None
+        self._geo_check_is_auto: bool = False
         self._core_check_worker: Optional[CoreCheckWorker] = None
         self._core_check_is_auto: bool = False
         self._core_dl_worker: Optional[CoreDownloadWorker] = None
         self._core_install_worker: Optional[CoreInstallWorker] = None
+        self._app_check_worker: Optional[AppUpdateCheckWorker] = None
+        self._app_dl_worker: Optional[AppUpdateDownloadWorker] = None
+        self._route_reset_worker: Optional[RouteResetWorker] = None
+        self._retiring_workers: set[QThread] = set()
+        self._app_update_progress: Optional[QProgressDialog] = None
         self._pending_core_swap: Optional[tuple[str, Path, bool]] = None
         self._conn_worker: Optional[ConnectionsTelemetryWorker] = None
         self._log_worker: Optional[CoreLogWorker] = None
@@ -226,6 +272,18 @@ class MainWindow(QMainWindow):
         self._core_auto_check_timer.timeout.connect(lambda: self._maybe_auto_check_core(force=True))
         self._core_auto_check_timer.start()
         QTimer.singleShot(4500, self._maybe_auto_check_core)
+
+        self._app_auto_check_timer = QTimer(self)
+        self._app_auto_check_timer.setInterval(24 * 60 * 60 * 1000)
+        self._app_auto_check_timer.timeout.connect(lambda: self._maybe_auto_check_app_update(force=True))
+        self._app_auto_check_timer.start()
+        QTimer.singleShot(6500, self._maybe_auto_check_app_update)
+
+        self._geo_auto_update_timer = QTimer(self)
+        self._geo_auto_update_timer.setInterval(24 * 60 * 60 * 1000)
+        self._geo_auto_update_timer.timeout.connect(lambda: self._maybe_auto_update_geodata(force=True))
+        self._geo_auto_update_timer.start()
+        QTimer.singleShot(8500, self._maybe_auto_update_geodata)
 
     def _threadsafe_engine_log(self, level: str, message: str) -> None:
         self.engine_log_signal.emit(level, message)
@@ -368,6 +426,7 @@ class MainWindow(QMainWindow):
 
         self._routing_page.mode_changed.connect(self._on_routing_mode_changed)
         self._routing_page.config_changed.connect(self._on_config_changed)
+        self._routing_page.reset_routes_requested.connect(self._on_reset_routes_requested)
         self._routing_page.yaml_tab_opened.connect(self._refresh_routing_yaml_tab)
         self._diagnostics_page.preview_config_requested.connect(self._show_config_preview)
         self._diagnostics_page.log_recording_toggled.connect(self._on_log_recording_toggled)
@@ -550,7 +609,7 @@ class MainWindow(QMainWindow):
         phys_name = detected.name if isinstance(detected, NetworkAdapterInfo) else ""
         ext_name = self._detected_external_vpn.name if self._detected_external_vpn else ""
         ext_dns = self._detected_external_vpn.dns_servers if self._detected_external_vpn else []
-        self._diagnostics_page.set_runtime_context(
+        self._routing_page.set_runtime_context(
             physical_interface=phys_name,
             gateway_running=(self._engine.state == GatewayState.RUNNING),
             external_vpn_interface=ext_name,
@@ -614,13 +673,37 @@ class MainWindow(QMainWindow):
             f"Обновлены источники правил: geoip={geoip_url} | geosite={geosite_url}",
         )
 
-    def _on_update_geodata_requested(self) -> None:
+    def _maybe_auto_update_geodata(self, force: bool = False) -> None:
         if self._geo_worker is not None and self._geo_worker.isRunning():
             return
+        if not force:
+            if time.time() - self._config.last_geo_check_ts < 24 * 3600:
+                return
+            geo_stat = get_geodata_status(self._engine.home_dir)
+            geoip_path = str((geo_stat.get("geoip") or {}).get("path") or "")
+            geosite_path = str((geo_stat.get("geosite") or {}).get("path") or "")
+            if geoip_path and geosite_path:
+                try:
+                    oldest_mtime = min(Path(geoip_path).stat().st_mtime, Path(geosite_path).stat().st_mtime)
+                    if time.time() - oldest_mtime < 24 * 3600:
+                        self._config.last_geo_check_ts = time.time()
+                        self._store.save(self._config)
+                        return
+                except OSError:
+                    pass
+        self._start_geodata_update(is_auto=True)
+
+    def _on_update_geodata_requested(self) -> None:
+        self._start_geodata_update(is_auto=False)
+
+    def _start_geodata_update(self, is_auto: bool) -> None:
+        if self._geo_worker is not None and self._geo_worker.isRunning():
+            return
+        self._geo_check_is_auto = is_auto
         self._dashboard_page.set_geodata_status("Скачивание GeoIP и GeoSite...", busy=True)
         self._diagnostics_page.append_log(
             "INFO",
-            f"Запущено обновление GeoIP/GeoSite ({self._config.geoip_url})...",
+            f"Запущено {'автоматическое ' if is_auto else ''}обновление GeoIP/GeoSite ({self._config.geoip_url})...",
         )
         worker = GeodataUpdateWorker(
             geoip_url=self._config.geoip_url,
@@ -636,13 +719,17 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_geodata_update_finished(self, ok: bool, message: str) -> None:
-        self._diagnostics_page.append_log("INFO" if ok else "ERROR", message)
+        is_auto = self._geo_check_is_auto
+        self._geo_check_is_auto = False
+        self._diagnostics_page.append_log("INFO" if ok else ("WARNING" if is_auto else "ERROR"), message)
         geo_stat = get_geodata_status(self._engine.home_dir)
         self._dashboard_page.set_geodata_status(self._format_geodata_status(geo_stat), busy=False)
         if ok:
+            self._config.last_geo_check_ts = time.time()
+            self._store.save(self._config)
             if self._engine.state == GatewayState.RUNNING:
                 self._hot_reload_gateway()
-        else:
+        elif not is_auto:
             QMessageBox.warning(self, "Ошибка обновления GeoIP / GeoSite", message)
 
     def _maybe_auto_check_core(self, force: bool = False) -> None:
@@ -703,6 +790,124 @@ class MainWindow(QMainWindow):
             )
             if reply == QMessageBox.StandardButton.Yes:
                 self._on_update_core_requested()
+
+    def _clear_worker(self, attr: str, worker: QThread) -> None:
+        if getattr(self, attr, None) is worker:
+            setattr(self, attr, None)
+        self._retiring_workers.discard(worker)
+
+    def _maybe_auto_check_app_update(self, force: bool = False) -> None:
+        if not force and (time.time() - self._config.last_app_check_ts < 24 * 3600):
+            return
+        if self._app_check_worker is not None and self._app_check_worker.isRunning():
+            return
+        if self._app_dl_worker is not None and self._app_dl_worker.isRunning():
+            return
+        worker = AppUpdateCheckWorker(parent=self)
+        worker.finished_check.connect(self._on_app_update_check_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda w=worker: self._clear_worker("_app_check_worker", w))
+        self._app_check_worker = worker
+        worker.start()
+
+    def _on_app_update_check_finished(
+        self,
+        ok: bool,
+        latest_tag: str,
+        asset_name: str,
+        asset_url: str,
+        asset_sha: str,
+        release_url: str,
+    ) -> None:
+        if not ok:
+            return
+        self._config.last_app_check_ts = time.time()
+        self._store.save(self._config)
+
+        if not latest_tag or not is_newer_version(latest_tag, APP_VERSION):
+            return
+
+        en = get_language() == "en"
+        title = "CatAWG Update" if en else "Обновление CatAWG"
+        text = (
+            f"A new CatAWG version is available: {APP_VERSION} → {latest_tag}.\n\nUpdate now?"
+            if en
+            else f"Доступна новая версия CatAWG: {APP_VERSION} → {latest_tag}.\n\nОбновить программу сейчас?"
+        )
+        self._diagnostics_page.append_log("INFO", f"Доступно обновление CatAWG: {APP_VERSION} → {latest_tag}")
+        reply = QMessageBox.question(
+            self,
+            title,
+            text,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        if asset_name and asset_url:
+            self._start_app_update_download(asset_name, asset_url, asset_sha)
+        else:
+            QDesktopServices.openUrl(QUrl(release_url))
+
+    def _start_app_update_download(self, asset_name: str, asset_url: str, expected_sha256: str = "") -> None:
+        if self._app_dl_worker is not None and self._app_dl_worker.isRunning():
+            return
+        en = get_language() == "en"
+        dlg = QProgressDialog(
+            f"Downloading {asset_name}..." if en else f"Загрузка {asset_name}...",
+            "Cancel" if en else "Отмена",
+            0,
+            100,
+            self,
+        )
+        dlg.setWindowTitle("CatAWG Update" if en else "Обновление CatAWG")
+        dlg.setWindowModality(Qt.WindowModality.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        self._app_update_progress = dlg
+
+        worker = AppUpdateDownloadWorker(
+            asset_name=asset_name,
+            asset_url=asset_url,
+            expected_sha256=expected_sha256,
+            parent=self,
+        )
+        dlg.canceled.connect(worker.requestInterruption)
+        worker.progress_percent.connect(dlg.setValue)
+        worker.finished_download.connect(self._on_app_update_download_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda w=worker: self._clear_worker("_app_dl_worker", w))
+        self._app_dl_worker = worker
+        worker.start()
+
+    def _on_app_update_download_finished(self, ok: bool, local_path: str, error_msg: str) -> None:
+        if self._app_update_progress is not None:
+            self._app_update_progress.close()
+            self._app_update_progress.deleteLater()
+            self._app_update_progress = None
+
+        if not ok or not local_path:
+            if error_msg and error_msg != "Загрузка отменена.":
+                QMessageBox.warning(
+                    self,
+                    "Ошибка обновления CatAWG",
+                    f"Не удалось скачать обновление:\n{error_msg}",
+                )
+            return
+
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", local_path])
+            else:
+                subprocess.Popen([local_path])
+            self._quit_cleanly()
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Ошибка запуска установщика",
+                f"Файл скачан в:\n{local_path}\n\nНо не удалось запустить автоматически: {exc}",
+            )
 
     def _on_update_core_requested(self) -> None:
         if self._core_dl_worker is not None and self._core_dl_worker.isRunning():
@@ -837,10 +1042,10 @@ class MainWindow(QMainWindow):
             self._config.tun_mtu_user_set = True
         self._store.save(self._config)
         self._set_ui_state(GatewayState.STARTING, "Поднятие CatAWG и настройка перехвата маршрутов...")
-        worker = GatewayActionWorker(self._engine, "start", self._config, self)
+        worker = GatewayActionWorker(self._engine, "start", copy.deepcopy(self._config), self)
         worker.finished_result.connect(self._on_action_finished)
         worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(lambda: setattr(self, "_action_worker", None))
+        worker.finished.connect(lambda w=worker: self._clear_worker("_action_worker", w))
         self._action_worker = worker
         worker.start()
 
@@ -854,23 +1059,46 @@ class MainWindow(QMainWindow):
         worker = GatewayActionWorker(self._engine, "stop", None, self)
         worker.finished_result.connect(self._on_action_finished)
         worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(lambda: setattr(self, "_stop_worker", None))
+        worker.finished.connect(lambda w=worker: self._clear_worker("_stop_worker", w))
         self._stop_worker = worker
         worker.start()
+
+    def _on_reset_routes_requested(self) -> None:
+        if self._route_reset_worker is not None and self._route_reset_worker.isRunning():
+            return
+        self._routing_page.set_reset_routes_busy(True)
+        running = self._engine.state == GatewayState.RUNNING
+        worker = RouteResetWorker(self._engine, running=running, parent=self)
+        worker.finished_reset.connect(self._on_reset_routes_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda w=worker: self._clear_worker("_route_reset_worker", w))
+        self._route_reset_worker = worker
+        worker.start()
+
+    def _on_reset_routes_finished(self, ok: bool, message: str) -> None:
+        self._routing_page.set_reset_routes_busy(False)
+        self._diagnostics_page.append_log("INFO" if ok else "WARNING", message)
+        if self._engine.state == GatewayState.RUNNING:
+            self._hot_reload_gateway()
+
+    def _on_action_worker_exited(self, worker: QThread) -> None:
+        self._clear_worker("_action_worker", worker)
+        if self._reload_pending and self._engine.state == GatewayState.RUNNING:
+            self._reload_pending = False
+            self._hot_reload_gateway()
 
     def _hot_reload_gateway(self) -> None:
         if self._engine.state != GatewayState.RUNNING:
             return
-        self._store.save(self._config)
         if self._action_worker is not None and self._action_worker.isRunning():
             # Queue one coalesced catch-up reload so user edits are NEVER silently dropped
             self._reload_pending = True
             return
         self._reload_pending = False
-        worker = GatewayActionWorker(self._engine, "reload", self._config, self)
+        worker = GatewayActionWorker(self._engine, "reload", copy.deepcopy(self._config), self)
         worker.finished_result.connect(self._on_action_finished)
         worker.finished.connect(worker.deleteLater)
-        worker.finished.connect(lambda: setattr(self, "_action_worker", None))
+        worker.finished.connect(lambda w=worker: self._on_action_worker_exited(w))
         self._action_worker = worker
         worker.start()
 
@@ -905,14 +1133,22 @@ class MainWindow(QMainWindow):
         )
 
     def _on_action_finished(self, action: str, ok: bool, message: str) -> None:
+        stopping_or_stopped = (
+            self._engine.state in (GatewayState.STOPPING, GatewayState.STOPPED)
+            or (self._stop_worker is not None and self._stop_worker.isRunning())
+        )
         if action == "start":
+            if stopping_or_stopped:
+                if self._engine.state == GatewayState.STOPPED:
+                    self._set_ui_state(GatewayState.STOPPED, "")
+                return
             if ok:
                 phys = self._engine.active_adapter.name if self._engine.active_adapter else ""
                 ext = self._engine.active_external_vpn.name if self._engine.active_external_vpn else ""
                 ext_dns = self._engine.active_external_vpn.dns_servers if self._engine.active_external_vpn else []
                 self._set_ui_state(GatewayState.RUNNING, self._format_running_detail())
                 self._start_telemetry_workers()
-                self._diagnostics_page.set_runtime_context(
+                self._routing_page.set_runtime_context(
                     phys,
                     True,
                     ext,
@@ -920,17 +1156,14 @@ class MainWindow(QMainWindow):
                     external_vpn_host_cidrs=getattr(self._engine, "_last_vpn_endpoint_cidrs", []),
                 )
             else:
-                if self._engine.state == GatewayState.STOPPED:
-                    # Cancelled cleanly by user clicking Stop during startup
-                    self._set_ui_state(GatewayState.STOPPED, "")
-                else:
-                    self._set_ui_state(GatewayState.ERROR, message)
-                    QMessageBox.critical(
-                        self,
-                        "Gateway Startup Error" if get_language() == "en" else "Ошибка запуска шлюза",
-                        message,
-                    )
+                self._set_ui_state(GatewayState.ERROR, message)
+                QMessageBox.critical(
+                    self,
+                    "Gateway Startup Error" if get_language() == "en" else "Ошибка запуска шлюза",
+                    message,
+                )
         elif action == "stop":
+            self._stop_telemetry_workers(blocking=False)
             en = get_language() == "en"
             self._set_ui_state(
                 GatewayState.STOPPED,
@@ -945,19 +1178,18 @@ class MainWindow(QMainWindow):
             else:
                 self._refresh_environment_async(force_refresh=True)
         elif action == "reload":
+            if stopping_or_stopped:
+                return
             if ok:
                 phys = self._engine.active_adapter.name if self._engine.active_adapter else ""
                 ext = self._engine.active_external_vpn.name if self._engine.active_external_vpn else ""
                 self._set_ui_state(GatewayState.RUNNING, self._format_running_detail())
-                self._diagnostics_page.set_runtime_context(phys, True, ext)
+                self._routing_page.set_runtime_context(phys, True, ext)
                 self._refresh_routing_yaml_tab()
                 if self._latency_worker:
                     self._latency_worker.update_tunnel_presence(has_t1=self._has_tunnel_1_ready(), has_t2=False)
             else:
                 QMessageBox.warning(self, "Применение режима", message)
-            if self._reload_pending and self._engine.state == GatewayState.RUNNING:
-                self._reload_pending = False
-                QTimer.singleShot(0, self._hot_reload_gateway)
 
     def _update_rail_status(self, state: GatewayState) -> None:
         en = get_language() == "en"
@@ -1095,8 +1327,10 @@ class MainWindow(QMainWindow):
             if worker is not None:
                 worker.stop()
                 if blocking:
-                    worker.wait(800)
+                    worker.wait(1500)
                 else:
+                    self._retiring_workers.add(worker)
+                    worker.finished.connect(lambda w=worker: self._retiring_workers.discard(w))
                     worker.finished.connect(worker.deleteLater)
         self._conn_worker = None
         self._latency_worker = None
@@ -1133,6 +1367,8 @@ class MainWindow(QMainWindow):
         return gen.yaml_text
 
     def _refresh_routing_yaml_tab(self) -> None:
+        if getattr(self._routing_page, "_active_tab", 0) != 1:
+            return
         self._routing_page.set_yaml_content(self._get_current_yaml_text())
 
     def _show_config_preview(self) -> None:
@@ -1292,12 +1528,15 @@ class MainWindow(QMainWindow):
             return
         self._shutdown_done = True
         self._reload_pending = False
+        # Cancel any in-flight engine startup/reload and unblock HTTP clients FIRST
+        self._engine._stop_event.set()
+        self._engine.api_client.close()
         if self._vpn_watcher is not None:
             self._vpn_watcher.stop()
-            self._vpn_watcher.wait(1000)
+            self._vpn_watcher.wait(1500)
             self._vpn_watcher = None
         self._stop_telemetry_workers(blocking=True)
-        for w in (
+        all_workers = [
             self._env_worker,
             self._action_worker,
             self._stop_worker,
@@ -1305,9 +1544,18 @@ class MainWindow(QMainWindow):
             self._geo_worker,
             self._core_dl_worker,
             self._core_install_worker,
-        ):
+            self._app_check_worker,
+            self._app_dl_worker,
+            self._route_reset_worker,
+            *list(self._retiring_workers),
+        ]
+        for w in all_workers:
             if w is not None and w.isRunning():
-                w.wait(1500)
+                w.requestInterruption()
+        for w in all_workers:
+            if w is not None and w.isRunning():
+                w.wait(2500)
+        self._retiring_workers.clear()
         if self._engine.state in (GatewayState.RUNNING, GatewayState.STARTING, GatewayState.STOPPING):
             self._engine.stop()
         self._engine.api_client.close()
